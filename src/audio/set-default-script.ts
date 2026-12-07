@@ -6,11 +6,13 @@ param(
     [string]$Mode = 'Set',
 
     [Parameter(Mandatory=$true)]
-    [ValidateSet('render', 'capture')]
+    [ValidateSet('render', 'capture', 'both')]
     [string]$Flow,
 
     [string]$TargetName = '',
     [string]$FallbackId = '',
+    [string]$InputName = '',
+    [string]$InputId = '',
     [ValidateSet('all', 'standard', 'communications')]
     [string]$RoleScope = 'all'
 )
@@ -55,23 +57,34 @@ namespace DefaultAudioPlugin {
         const int DEVICE_STATE_ACTIVE = 1;
         const int E_NOTFOUND = unchecked((int)0x80070490);
 
-        public static Endpoint SetDefault(string flowName, string targetName, string savedId, string scope) {
-            int flow = flowName == "capture" ? 1 : 0;
+        public static Endpoint[] SetDefaults(string group, string targetName, string savedId,
+                                              string inputName, string inputId, string scope) {
             IMMDeviceEnumerator enumerator = CoreAudio.OpenEnumerator();
             IPolicyConfig policy = null;
             try {
-                Endpoint endpoint = FindById(enumerator, flow, savedId);
-                if (endpoint == null) {
-                    endpoint = ResolveEndpoint(EnumerateActiveEndpoints(enumerator, flow), targetName, savedId);
-                }
-                ApplyRoles(endpoint.Id, scope, role => DefaultId(enumerator, flow, role), (id, role) => {
+                // Resolve every requested endpoint before writing any Windows defaults.
+                Endpoint[] targets = new Endpoint[2];
+                int firstFlow = group == "capture" ? 1 : 0;
+                targets[firstFlow] = FindTarget(enumerator, firstFlow, targetName, savedId);
+                if (group == "both") targets[1] = FindTarget(enumerator, 1, inputName, inputId);
+                Func<int, int, string> get = (flow, role) => DefaultId(enumerator, flow, role);
+                ApplyRoles(targets, scope, get, (flow, role, id) => {
                     if (policy == null) policy = (IPolicyConfig)(object)new PolicyConfigClient();
                     Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(id, role));
                 });
-                return endpoint;
+                return targets;
             } finally {
                 if (policy != null) Marshal.ReleaseComObject(policy);
                 Marshal.ReleaseComObject(enumerator);
+            }
+        }
+
+        static Endpoint FindTarget(IMMDeviceEnumerator enumerator, int flow, string name, string id) {
+            try {
+                return FindById(enumerator, flow, id) ??
+                    ResolveEndpoint(EnumerateActiveEndpoints(enumerator, flow), name, id);
+            } catch (Exception e) {
+                throw new Exception((flow == 0 ? "Output: " : "Input: ") + e.Message, e);
             }
         }
 
@@ -244,27 +257,44 @@ namespace DefaultAudioPlugin {
             return String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static void ApplyRoles(string id, string scope, Func<int, string> get, Action<string, int> set) {
+        class RoleChange {
+            public int Flow, Role;
+            public string Previous, Target;
+        }
+
+        internal static void ApplyRoles(Endpoint[] targets, string scope,
+                                        Func<int, int, string> get, Action<int, int, string> set) {
             int[] roles = scope == "communications" ? new int[] { 2 } :
                           scope == "standard" ? new int[] { 0, 1 } : new int[] { 0, 1, 2 };
-            string[] previous = new string[3];
-            foreach (int role in roles) previous[role] = get(role);
-            List<int> changed = new List<int>();
-            try {
+            List<RoleChange> changes = new List<RoleChange>();
+            for (int flow = 0; flow < targets.Length; flow++) {
+                if (targets[flow] == null) continue;
+                string target = targets[flow].Id;
                 foreach (int role in roles) {
-                    if (SameId(previous[role], id)) continue;
-                    set(id, role);
-                    changed.Add(role);
+                    string previous = get(flow, role);
+                    if (!SameId(previous, target)) changes.Add(new RoleChange {
+                        Flow = flow, Role = role, Previous = previous, Target = target
+                    });
+                }
+            }
+            int applied = 0;
+            try {
+                for (; applied < changes.Count; applied++) {
+                    RoleChange change = changes[applied];
+                    set(change.Flow, change.Role, change.Target);
                 }
             } catch (Exception failure) {
-                List<int> unrestored = new List<int>();
-                changed.Reverse();
-                foreach (int role in changed) {
+                List<string> unrestored = new List<string>();
+                for (int i = applied - 1; i >= 0; i--) {
+                    RoleChange change = changes[i];
                     try {
-                        if (!SameId(get(role), id)) continue;
-                        if (previous[role] == null) unrestored.Add(role);
-                        else set(previous[role], role);
-                    } catch { unrestored.Add(role); }
+                        if (!SameId(get(change.Flow, change.Role), change.Target)) continue;
+                        if (change.Previous != null) {
+                            set(change.Flow, change.Role, change.Previous);
+                            continue;
+                        }
+                    } catch { /* Report roles that could not be restored below. */ }
+                    unrestored.Add((change.Flow == 0 ? "output " : "input ") + change.Role);
                 }
                 if (unrestored.Count > 0) throw new Exception(failure.Message +
                     " (could not restore roles " + String.Join(", ", unrestored) + ")", failure);
@@ -277,11 +307,24 @@ namespace DefaultAudioPlugin {
 
     $TAB = [char]9
     if ($Mode -eq 'List') {
-        $payload = @([DefaultAudioPlugin.Setter]::ListDevices($Flow) |
-            ForEach-Object { [pscustomobject]@{ id = $_.Id; name = $_.Name; defaultRoles = $_.DefaultRoles.ToArray() } })
+        $directions = if ($Flow -eq 'both') { 'render', 'capture' } else { $Flow }
+        $payload = @(foreach ($direction in $directions) {
+            foreach ($device in [DefaultAudioPlugin.Setter]::ListDevices($direction)) {
+                @{ flow = $direction; id = $device.Id; name = $device.Name; defaultRoles = $device.DefaultRoles.ToArray() }
+            }
+        })
     } else {
-        $result = [DefaultAudioPlugin.Setter]::SetDefault($Flow, $TargetName, $FallbackId, $RoleScope)
-        $payload = @{ deviceId = $result.Id; name = $result.Name; matchedBy = $result.MatchedBy }
+        function SwitchResult($device) {
+            @{ deviceId = $device.Id; name = $device.Name; matchedBy = $device.MatchedBy }
+        }
+        $targets = [DefaultAudioPlugin.Setter]::SetDefaults($Flow, $TargetName, $FallbackId, $InputName, $InputId, $RoleScope)
+        if ($Flow -eq 'both') {
+            $payload = @{ output = SwitchResult $targets[0]; input = SwitchResult $targets[1] }
+        } elseif ($Flow -eq 'capture') {
+            $payload = SwitchResult $targets[1]
+        } else {
+            $payload = SwitchResult $targets[0]
+        }
     }
     Write-Output ("OK" + $TAB + (ConvertTo-Json -Compress -Depth 3 -InputObject $payload))
 } catch {

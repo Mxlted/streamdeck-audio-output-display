@@ -4,10 +4,12 @@ import * as url from "node:url";
 
 import { AudioDeviceAction } from "./actions/audio-device.js";
 import {
+    SetDefaultDevicesAction,
     SetDefaultInputDeviceAction,
     SetDefaultOutputDeviceAction,
 } from "./actions/set-default-device.js";
 import { AudioDetector } from "./audio/detector.js";
+import { AudioDefaultDeviceSetter, type AudioDeviceGroup } from "./audio/default-device-setter.js";
 import { AudioWatcher } from "./audio/watcher.js";
 import { initLogger, LogLevel as FileLogLevel } from "./utils/logger.js";
 
@@ -62,8 +64,17 @@ audioAction = new AudioDeviceAction({
 });
 
 streamDeck.actions.registerAction(audioAction);
-streamDeck.actions.registerAction(new SetDefaultOutputDeviceAction());
-streamDeck.actions.registerAction(new SetDefaultInputDeviceAction());
+const setter = new AudioDefaultDeviceSetter();
+const switchActions = [
+    new SetDefaultOutputDeviceAction(setter, refreshDevicePickers),
+    new SetDefaultInputDeviceAction(setter, refreshDevicePickers),
+    new SetDefaultDevicesAction(setter, refreshDevicePickers),
+];
+for (const action of switchActions) streamDeck.actions.registerAction(action);
+
+function refreshDevicePickers(changed: AudioDeviceGroup): void {
+    for (const action of switchActions) action.refreshDeviceList(changed);
+}
 
 function shutdown(reason: string, exitCode: number): void {
     if (shuttingDown) return;

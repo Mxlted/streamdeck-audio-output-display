@@ -3,7 +3,7 @@
     "Name": "Default Audio Device",
     "Description": "Displays and sets default Windows audio devices from Stream Deck keys.",
     "Author": "Nathan",
-    "Version": "1.4.0.0",
+    "Version": "1.5.0.0",
     "Icon": "imgs/plugin/marketplace",
     "URL": "https://github.com/Mxlted/streamdeck-audio-output-display",
     "SupportURL": "https://github.com/Mxlted/streamdeck-audio-output-display/issues",
@@ -26,7 +26,7 @@
     "CategoryIcon": "imgs/plugin/category-icon",
     "Actions": [
         {
-            "Name": "Default Audio",
+            "Name": "Display Default Audio",
             "UUID": "com.nathan.defaultaudio.show",
             "Icon": "imgs/actions/audio-device/display-icon",
             "Tooltip": "Shows the current default audio output device. Press to refresh.",
@@ -48,6 +48,30 @@
             "DisableAutomaticStates": true,
             "SupportedInKeyLogicActions": false,
             "SupportedInMultiActions": false
+        },
+        {
+            "Name": "Set Default Audio Devices",
+            "UUID": "com.nathan.defaultaudio.set-devices",
+            "Icon": "imgs/actions/audio-device/pair-icon",
+            "Tooltip": "Sets your chosen output and input devices together with one press.",
+            "PropertyInspectorPath": "ui/set-default-device.html",
+            "Controllers": [
+                "Keypad"
+            ],
+            "States": [
+                {
+                    "Image": "imgs/actions/audio-device/pair-key",
+                    "TitleAlignment": "middle",
+                    "FontSize": 9,
+                    "FontStyle": "Bold",
+                    "FontFamily": "Arial",
+                    "TitleColor": "#FFFFFF",
+                    "ShowTitle": true
+                }
+            ],
+            "DisableAutomaticStates": true,
+            "SupportedInKeyLogicActions": true,
+            "SupportedInMultiActions": true
         },
         {
             "Name": "Set Default Output",

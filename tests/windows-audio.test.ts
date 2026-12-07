@@ -29,7 +29,11 @@ test("registry fallback parses Windows key paths, skips inactive endpoints and h
 
 test("Windows lists input and output roles and the one-shot reader agrees with the output list", windows, async () => {
     const setter = new AudioDefaultDeviceSetter();
-    const [outputs, inputs] = await Promise.all([setter.listDevices("render"), setter.listDevices("capture")]);
+    const [outputs, inputs, both] = await Promise.all([
+        setter.listDevices("render"), setter.listDevices("capture"), setter.listDevices("both"),
+    ]);
+    assert.deepEqual(both.filter((d) => d.flow === "render"), outputs);
+    assert.deepEqual(both.filter((d) => d.flow === "capture"), inputs);
     for (const devices of [outputs, inputs]) {
         const roles = devices.flatMap((d) => d.defaultRoles);
         assert.equal(new Set(roles).size, roles.length);
@@ -65,26 +69,49 @@ test("an immediate watcher stop and restart leaves the replacement able to serve
     }
 });
 
-test("the Windows switcher applies each scope, skips no-op writes and restores prior roles on failure", windows, async (t) => {
+test("single and paired Windows switches honor role scopes and roll back across flows on failure", windows, async (t) => {
     const probe = String.raw`
 namespace DefaultAudioPlugin {
     public static class RoleProbe {
         public static string Run(string scope, bool failMedia) {
             string[] defaults = { "speakers", "music", "calls" };
+            Endpoint[] targets = { new Endpoint { Id = "headset" }, null };
             var calls = new System.Collections.Generic.List<int>();
             try {
-                Setter.ApplyRoles("headset", scope, role => defaults[role], (id, role) => {
+                Setter.ApplyRoles(targets, scope, (flow, role) => defaults[role], (flow, role, id) => {
                     calls.Add(role);
                     if (failMedia && role == 1) throw new Exception("device unplugged");
                     defaults[role] = id;
                 });
-                Setter.ApplyRoles("headset", scope, role => defaults[role], (id, role) => {
+                Setter.ApplyRoles(targets, scope, (flow, role) => defaults[role], (flow, role, id) => {
                     throw new Exception("unexpected second write");
                 });
             } catch (Exception e) {
                 if (!failMedia || e.Message != "device unplugged") throw;
             }
             return String.Join(",", defaults) + "/" + String.Join(",", calls);
+        }
+
+        public static string Pair(string scope, string failure) {
+            string[][] defaults = { new string[] { "a", "b", "c" }, new string[] { "d", "e", "f" } };
+            Endpoint[] targets = { new Endpoint { Id = "speakers" }, new Endpoint { Id = "mic" } };
+            var calls = new System.Collections.Generic.List<string>();
+            try {
+                Setter.ApplyRoles(targets, scope, (flow, role) => {
+                    if (failure == "read" && flow == 1) throw new Exception("unavailable");
+                    return defaults[flow][role];
+                }, (flow, role, id) => {
+                    if (failure == "write" && flow == 1 && role == 1) {
+                        defaults[0][2] = "external";
+                        throw new Exception("unavailable");
+                    }
+                    calls.Add(flow + "." + role);
+                    defaults[flow][role] = id;
+                });
+            } catch (Exception e) {
+                if (failure == "" || e.Message != "unavailable") throw;
+            }
+            return String.Join(",", defaults[0]) + "/" + String.Join(",", defaults[1]) + "/" + String.Join(",", calls);
         }
     }
 }`;
@@ -100,9 +127,17 @@ ${POWERSHELL_SET_DEFAULT_SCRIPT.slice(start, end)}
 ${probe}
 '@ -ReferencedAssemblies 'System.Core'
 foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.RoleProbe]::Run($scope, $false) }
-[DefaultAudioPlugin.RoleProbe]::Run('all', $true)`);
+[DefaultAudioPlugin.RoleProbe]::Run('all', $true)
+foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.RoleProbe]::Pair($scope, '') }
+[DefaultAudioPlugin.RoleProbe]::Pair('all', 'read')
+[DefaultAudioPlugin.RoleProbe]::Pair('all', 'write')`);
     const result = await runProcess(POWERSHELL_EXE, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file], { timeoutMs: 7000 });
     assert.deepEqual(result.trim().split(/\r?\n/), [
         "headset,headset,headset/0,1,2", "headset,headset,calls/0,1", "speakers,music,headset/2", "speakers,music,calls/0,1,0",
+        "speakers,speakers,speakers/mic,mic,mic/0.0,0.1,0.2,1.0,1.1,1.2",
+        "speakers,speakers,c/mic,mic,f/0.0,0.1,1.0,1.1",
+        "a,b,speakers/d,e,mic/0.2,1.2",
+        "a,b,c/d,e,f/",
+        "a,b,external/d,e,f/0.0,0.1,0.2,1.0,1.0,0.1,0.0",
     ]);
 });

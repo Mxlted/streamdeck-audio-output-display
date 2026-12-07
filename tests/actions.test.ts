@@ -7,12 +7,21 @@ import streamDeck, {
 } from "@elgato/streamdeck";
 import type { JsonObject } from "@elgato/utils";
 import { AudioDeviceAction, type AudioDeviceSettings } from "../src/actions/audio-device.js";
-import { SetDefaultOutputDeviceAction, type SetDefaultDeviceSettings } from "../src/actions/set-default-device.js";
+import { SetDefaultDevicesAction, SetDefaultInputDeviceAction, SetDefaultOutputDeviceAction, type SetDefaultDeviceSettings } from "../src/actions/set-default-device.js";
 import type { DetectionResult } from "../src/audio/detector.js";
-import type { SetDefaultDeviceRequest, SetDefaultDeviceResult } from "../src/audio/default-device-setter.js";
+import type { AudioDefaultDeviceSetter, SetDefaultDeviceRequest, SetDefaultDeviceResult } from "../src/audio/default-device-setter.js";
 import { getLogger, initLogger, LogLevel } from "../src/utils/logger.js";
 
 initLogger({ logDir: ".test-dist/logs", minLevel: LogLevel.ERROR });
+
+function fakeSetter(overrides: Partial<Pick<AudioDefaultDeviceSetter, "setDefault" | "setPair" | "listDevices">> = {}) {
+    return {
+        listDevices: async () => [],
+        setDefault: () => assert.fail("unexpected single switch"),
+        setPair: () => assert.fail("unexpected paired switch"),
+        ...overrides,
+    };
+}
 
 function deckKey<T extends JsonObject>(id: string, settings: T) {
     const titles: string[] = [];
@@ -140,14 +149,13 @@ test("switches run in press order, suppress duplicate presses and retain key lab
     const logFailure = t.mock.method(getLogger(), "error", () => undefined);
     const first = Promise.withResolvers<SetDefaultDeviceResult>();
     const calls: SetDefaultDeviceRequest[] = [];
-    const action = new SetDefaultOutputDeviceAction({
-        listDevices: async () => [],
+    const action = new SetDefaultOutputDeviceAction(fakeSetter({
         setDefault: async (request) => {
             calls.push(request);
             if (calls.length === 1) return first.promise;
             return { deviceId: request.fallbackDeviceId!, name: request.targetName!, matchedBy: "endpoint-id" };
         },
-    });
+    }));
     const a = deckKey<SetDefaultDeviceSettings>("a", { selectedDeviceId: "1", selectedDeviceName: "Speakers" });
     const b = deckKey<SetDefaultDeviceSettings>("b", {
         selectedDeviceId: "2", selectedDeviceName: "Headset", roleScope: "communications",
@@ -171,7 +179,7 @@ test("switches run in press order, suppress duplicate presses and retain key lab
 test("device ID recovery preserves inspector edits and never overwrites a new selection", async () => {
     for (const changedDevice of [false, true]) {
         const result = Promise.withResolvers<SetDefaultDeviceResult>();
-        const action = new SetDefaultOutputDeviceAction({ listDevices: async () => [], setDefault: () => result.promise });
+        const action = new SetDefaultOutputDeviceAction(fakeSetter({ setDefault: () => result.promise }));
         const key = deckKey<SetDefaultDeviceSettings>("a", { fallbackDeviceId: "old", targetName: "Headset" });
         const press = action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
         key.state.settings = {
@@ -184,4 +192,88 @@ test("device ID recovery preserves inspector edits and never overwrites a new se
             selectedDeviceId: "new", selectedDeviceName: "Headset", roleScope: "standard", extra: "retain",
         }]);
     }
+});
+
+test("a paired key identifies a missing selection before requesting any switch", async () => {
+    const action = new SetDefaultDevicesAction(fakeSetter());
+    const device = { id: "id", name: "USB" };
+    const cases: [SetDefaultDeviceSettings, string][] = [
+        [{}, "Pick\nDevices"], [{ output: device }, "Pick\nInput"], [{ input: device }, "Pick\nOutput"],
+    ];
+    for (const [settings, title] of cases) {
+        const key = deckKey("pair", settings);
+        await action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+        assert.deepEqual(key.titles, [title]);
+        assert.deepEqual(key.feedback, ["alert"]);
+    }
+});
+
+test("a paired press uses one scope for both devices and recovers only selections that still match", async () => {
+    const completed = Promise.withResolvers<[SetDefaultDeviceResult, SetDefaultDeviceResult]>();
+    const output = { id: "old-out", name: "Speakers (Desk)" };
+    const input = { id: "old-in", name: "Microphone (USB)" };
+    const key = deckKey<SetDefaultDeviceSettings>("pair", { output, input, roleScope: "communications" });
+    let calls = 0;
+    const action = new SetDefaultDevicesAction(fakeSetter({
+        setPair: (out, mic, scope) => {
+            calls++;
+            assert.deepEqual([out, mic, scope], [output, input, "communications"]);
+            return completed.promise;
+        },
+    }));
+    await action.onWillAppear(key.event() as WillAppearEvent<SetDefaultDeviceSettings>);
+    assert.deepEqual(key.titles, ["Desk\n+\nUSB"]);
+    const press = action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    await action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    const newInput = { id: "other", name: "Boom mic" };
+    key.state.settings = { output, input: newInput, roleScope: "standard", extra: "keep" };
+    completed.resolve([
+        { deviceId: "new-out", name: output.name, matchedBy: "exact-name" },
+        { deviceId: "new-in", name: input.name, matchedBy: "exact-name" },
+    ]);
+    await press;
+    assert.equal(calls, 1);
+    assert.deepEqual(key.saved, [{
+        output: { id: "new-out", name: output.name }, input: newInput, roleScope: "standard", extra: "keep",
+    }]);
+    assert.deepEqual(key.feedback, ["ok"]);
+});
+
+test("a paired switch waits for earlier input and output writes and finishes before a later single switch", async () => {
+    const render = Promise.withResolvers<SetDefaultDeviceResult>();
+    const capture = Promise.withResolvers<SetDefaultDeviceResult>();
+    const pair = Promise.withResolvers<[SetDefaultDeviceResult, SetDefaultDeviceResult]>();
+    const calls: string[] = [];
+    const setter = fakeSetter({
+        setDefault: (request) => {
+            calls.push(request.flow);
+            return request.flow === "render" ? render.promise : capture.promise;
+        },
+        setPair: () => { calls.push("both"); return pair.promise; },
+    });
+    const out = new SetDefaultOutputDeviceAction(setter);
+    const mic = new SetDefaultInputDeviceAction(setter);
+    const both = new SetDefaultDevicesAction(setter);
+    const singleSettings = { selectedDeviceId: "usb", selectedDeviceName: "USB" };
+    const outKey = deckKey("out", singleSettings);
+    const micKey = deckKey("mic", singleSettings);
+    const device = { id: "usb", name: "USB" };
+    const pairKey = deckKey("pair", { input: device, output: device });
+    const first = out.onKeyDown(outKey.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    const second = mic.onKeyDown(micKey.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    const third = both.onKeyDown(pairKey.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    const fourth = mic.onKeyDown(micKey.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    await tick();
+    assert.deepEqual(calls, ["render", "capture"]);
+    const result = { name: "USB", deviceId: "usb", matchedBy: "endpoint-id" };
+    render.resolve(result);
+    await first;
+    assert.deepEqual(calls, ["render", "capture"]);
+    capture.resolve(result);
+    await second;
+    await tick();
+    assert.deepEqual(calls, ["render", "capture", "both"]);
+    pair.resolve([result, result]);
+    await Promise.all([third, fourth]);
+    assert.deepEqual(calls, ["render", "capture", "both", "capture"]);
 });

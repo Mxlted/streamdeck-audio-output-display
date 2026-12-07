@@ -2,14 +2,20 @@
     "use strict";
 
     const select = document.getElementById("deviceSelect");
+    const inputSelect = document.getElementById("inputSelect");
     const roleScope = document.getElementById("roleScope");
     const refreshButton = document.getElementById("refreshDevices");
     const status = document.getElementById("status");
     let settings = {};
     let devices;
+    let paired = false;
 
     const connection = new window.StreamDeckPIConnection({
         onOpen: (initialSettings) => {
+            paired = connection.action === "com.nathan.defaultaudio.set-devices";
+            document.getElementById("deviceLabel").textContent = paired ? "Output" : "Device";
+            document.getElementById("inputRow").hidden = !paired;
+            if (paired) document.title = "Set Default Audio Devices";
             applySettings(initialSettings);
             roleScope.disabled = false;
             requestDevices();
@@ -30,19 +36,26 @@
     roleScope.addEventListener("change", () => {
         save({ ...settings, roleScope: roleScope.value });
     });
-    select.addEventListener("change", () => {
-        const option = select.selectedOptions[0];
-        if (!option?.value) return;
+    select.addEventListener("change", () => selectDevice(select, "output"));
+    inputSelect.addEventListener("change", () => selectDevice(inputSelect, "input"));
 
+    function selectDevice(picker, slot) {
+        const option = picker.selectedOptions[0];
+        if (!option?.value) return;
+        const name = option.dataset.name || "";
+        if (paired) {
+            save({ ...settings, [slot]: { id: option.value, name } });
+            return;
+        }
         const updated = {
             ...settings,
             selectedDeviceId: option.value,
-            selectedDeviceName: option.dataset.name || "",
+            selectedDeviceName: name,
         };
         delete updated.fallbackDeviceId;
         delete updated.targetName;
         save(updated);
-    });
+    }
 
     function save(updated) {
         if (connection.setSettings(updated)) {
@@ -63,6 +76,7 @@
     function requestDevices(force = false) {
         devices = undefined;
         select.disabled = true;
+        inputSelect.disabled = true;
         refreshButton.disabled = true;
         setStatus("Loading devices…", "");
         if (!connection.sendToPlugin({ type: "list-devices", force })) {
@@ -81,23 +95,42 @@
         if (payload?.type === "device-list") {
             devices = Array.isArray(payload.devices) ? payload.devices : [];
             renderDevices();
-            setStatus(`${devices.length} active device${devices.length === 1 ? "" : "s"}`, "ok");
         } else if (payload?.type === "device-list-error") {
             devices = undefined;
-            select.disabled = true;
+            for (const picker of [select, inputSelect]) {
+                picker.disabled = true;
+                picker.replaceChildren(new Option("Unable to load devices", ""));
+            }
             refreshButton.disabled = false;
-            select.replaceChildren(new Option("Unable to load devices", ""));
             setStatus(payload.message || "Unable to load devices", "error");
         }
     }
 
     function renderDevices() {
-        select.replaceChildren();
         refreshButton.disabled = false;
+        if (paired) {
+            const outputs = devices.filter((device) => device.flow === "render");
+            const inputs = devices.filter((device) => device.flow === "capture");
+            renderPicker(select, outputs, settings.output);
+            renderPicker(inputSelect, inputs, settings.input);
+            setStatus(`${countLabel(outputs.length, "output")} · ${countLabel(inputs.length, "input")}`, "ok");
+        } else {
+            renderPicker(select, devices, {
+                id: settings.selectedDeviceId || settings.fallbackDeviceId,
+                name: settings.selectedDeviceName || settings.targetName,
+            });
+            setStatus(countLabel(devices.length, "active device"), "ok");
+        }
+    }
 
-        const selectedId = settings.selectedDeviceId || settings.fallbackDeviceId || "";
-        const selectedName = settings.selectedDeviceName || settings.targetName || "";
+    function countLabel(count, noun) {
+        return `${count} ${noun}${count === 1 ? "" : "s"}`;
+    }
 
+    function renderPicker(select, devices, saved) {
+        select.replaceChildren();
+        const selectedId = saved?.id || "";
+        const selectedName = saved?.name || "";
         const nameCounts = new Map();
         for (const device of devices) {
             const name = device.name.toLowerCase();

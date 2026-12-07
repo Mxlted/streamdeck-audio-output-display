@@ -5,6 +5,20 @@ import test from "node:test";
 
 const pluginRoot = path.resolve(process.cwd(), "com.nathan.defaultaudio.sdPlugin");
 
+test("existing display keys keep their UUID and the paired switch has its own assets and inspector", async () => {
+    const manifest = JSON.parse(await fs.readFile(path.join(pluginRoot, "manifest.json"), "utf8")) as {
+        Actions: { Name: string; UUID: string; Icon: string; States: { Image: string }[]; PropertyInspectorPath: string }[];
+    };
+    const actions = new Map(manifest.Actions.map((action) => [action.UUID, action]));
+    assert.equal(actions.get("com.nathan.defaultaudio.show")?.Name, "Display Default Audio");
+    const pair = actions.get("com.nathan.defaultaudio.set-devices");
+    assert.equal(pair?.Name, "Set Default Audio Devices");
+    assert.ok(pair);
+    for (const file of [pair.Icon + ".svg", pair.States[0].Image + ".svg", pair.PropertyInspectorPath]) {
+        await fs.access(path.join(pluginRoot, file));
+    }
+});
+
 test("property inspectors are self-contained and expose the Stream Deck callback", async () => {
     for (const fileName of ["audio-device.html", "set-default-device.html"]) {
         const htmlPath = path.join(pluginRoot, "ui", fileName);

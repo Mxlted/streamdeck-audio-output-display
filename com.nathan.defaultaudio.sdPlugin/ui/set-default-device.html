@@ -15,8 +15,15 @@
 <body>
     <main>
         <label class="field-row" for="deviceSelect">
-            <span>Device</span>
+            <span id="deviceLabel">Device</span>
             <select id="deviceSelect" disabled>
+                <option value="">Loading devices…</option>
+            </select>
+        </label>
+
+        <label id="inputRow" class="field-row" for="inputSelect" hidden>
+            <span>Input</span>
+            <select id="inputSelect" disabled>
                 <option value="">Loading devices…</option>
             </select>
         </label>

@@ -1,6 +1,6 @@
 # Default Audio Device (Stream Deck Plugin)
 
-A Windows Stream Deck plugin that displays the current default Windows audio output device on a key, plus actions for setting the default output or input device. The display key updates automatically when Windows changes the default device, and you can press it at any time to force a re-detect.
+A Windows Stream Deck plugin that displays the default audio output and can switch an output, an input, or a pair of devices with one press. The display key updates automatically when Windows changes the default output.
 
 ## [Overview](#overview) · [Requirements](#requirements) · [Installation](#installation) · [Build from source](#build-from-source) · [Troubleshooting](#troubleshooting)
 
@@ -13,6 +13,7 @@ The displayed name stays in sync without polling: a long-running PowerShell + C#
 ### Features
 
 - Shows the current default Windows audio output device on the key.
+- **Set Default Audio Devices** pairs an output with an input, such as headphones and a USB microphone. Both endpoints must be available to switch. If Windows fails partway through, the plugin attempts to restore the roles it changed.
 - Each input or output switch key can change the standard default, the communications default, or both. Existing keys use both.
 - The device picker lists active devices and marks their current Windows roles. A saved device stays identifiable when unplugged.
 - Setter actions save both endpoint ID and friendly name. The active endpoint ID is authoritative; exact friendly-name matching recovers from ID changes after a replug or driver update.
@@ -40,7 +41,7 @@ The displayed name stays in sync without polling: a long-running PowerShell + C#
 
 ### Tech stack
 
-- Elgato Stream Deck manifest SDK v2 with the official `@elgato/streamdeck` 2.x Node SDK.
+- Elgato Stream Deck manifest SDK v2 with the official `@elgato/streamdeck` 2.x Node SDK. Its utilities use the `zod/v4-mini` entry point, which the scoped npm override resolves to a patched Zod 4 release.
 - TypeScript, bundled with Rollup to a single ES module.
 - Node.js runtime (Stream Deck-bundled Node 24).
 - PowerShell with embedded C# (`Add-Type`) calling the Windows Core Audio COM API for the persistent watcher/broker and one-shot fallback operations.
@@ -65,14 +66,16 @@ This is the recommended path for everyday users.
 1. Download the latest `.streamDeckPlugin` file from the Releases page:
    https://github.com/Mxlted/streamdeck-audio-output-display/releases
 2. Double-click the downloaded file. The Stream Deck application will prompt to install the plugin.
-3. In the Stream Deck app, open the Actions list and drag **Default Audio**, **Set Default Output**, or **Set Default Input** onto a key.
-4. (Optional) Open the **Default Audio** property inspector to configure display options:
+3. In the Stream Deck app, open the Actions list and drag **Display Default Audio**, **Set Default Audio Devices**, **Set Default Output**, or **Set Default Input** onto a key.
+4. (Optional) Open the **Display Default Audio** property inspector to configure display options:
    - **Custom label** to force a fixed string.
    - **Max length** to control truncation.
    - **Aggressive shorten** to strip driver suffixes.
    - **Name style** to pick `role`, `model`, or `full`.
 
 For **Set Default Output** or **Set Default Input**, choose a **Device** and use **Change** to choose which defaults the key sets.
+
+For **Set Default Audio Devices**, choose one **Output** and one **Input**. The **Change** setting applies to both. For example, a headset key can select the headset earpieces and microphone together for calls.
 
 | Change | Windows roles |
 | --- | --- |
