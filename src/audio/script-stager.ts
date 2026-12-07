@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 
 const stagedScripts = new Map<string, Promise<string>>();
 
@@ -10,27 +11,17 @@ const stagedScripts = new Map<string, Promise<string>>();
  * writes self-heal.
  */
 export function stagePowerShellScript(fileName: string, content: string): Promise<string> {
-    const existing = stagedScripts.get(fileName);
+    const digest = createHash("sha256").update(content).digest("hex").slice(0, 16);
+    const file = path.join(os.tmpdir(), "com.nathan.defaultaudio", `${digest}-${fileName}`);
+    const existing = stagedScripts.get(file);
     if (existing) return existing;
 
-    const operation = stage(fileName, content);
-    stagedScripts.set(fileName, operation);
-    void operation.then(
-        () => {
-            if (stagedScripts.get(fileName) === operation) stagedScripts.delete(fileName);
-        },
-        () => {
-            if (stagedScripts.get(fileName) === operation) stagedScripts.delete(fileName);
-        },
-    );
+    const operation = stage(file, content).finally(() => stagedScripts.delete(file));
+    stagedScripts.set(file, operation);
     return operation;
 }
 
-async function stage(fileName: string, content: string): Promise<string> {
-    const dir = path.join(os.tmpdir(), "com.nathan.defaultaudio");
-    const file = path.join(dir, fileName);
-    await fs.mkdir(dir, { recursive: true });
-
+async function stage(file: string, content: string): Promise<string> {
     try {
         const current = await fs.readFile(file, "utf8");
         if (current === content) return file;
@@ -38,6 +29,14 @@ async function stage(fileName: string, content: string): Promise<string> {
         /* Missing or unreadable scripts are rewritten below. */
     }
 
-    await fs.writeFile(file, content, { encoding: "utf8" });
+    // A running release and a development build can stage helpers concurrently.
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+        await fs.writeFile(temporary, content, "utf8");
+        await fs.rename(temporary, file);
+    } finally {
+        await fs.rm(temporary, { force: true });
+    }
     return file;
 }

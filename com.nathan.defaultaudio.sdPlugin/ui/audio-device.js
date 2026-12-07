@@ -29,12 +29,15 @@
     ) => connection.connect(port, propertyInspectorUUID, registerEvent, actionInfo);
 
     customLabel.addEventListener("input", queueSave);
+    customLabel.addEventListener("change", flushSave);
     nameStyle.addEventListener("change", save);
     aggressiveShorten.addEventListener("change", save);
     maxLength.addEventListener("input", () => {
         maxLengthValue.value = maxLength.value;
         queueSave();
     });
+    maxLength.addEventListener("change", flushSave);
+    window.addEventListener("pagehide", flushSave);
 
     function applySettings(nextSettings) {
         settings = nextSettings;
@@ -50,8 +53,13 @@
         saveTimer = setTimeout(save, 150);
     }
 
+    function flushSave() {
+        if (saveTimer !== undefined) save();
+    }
+
     function save() {
         clearTimeout(saveTimer);
+        saveTimer = undefined;
         settings = {
             ...settings,
             customLabel: customLabel.value,
@@ -59,7 +67,7 @@
             maxLength: Number(maxLength.value),
             aggressiveShorten: aggressiveShorten.checked,
         };
-        connection.setSettings(settings);
+        if (!connection.setSettings(settings)) setStatus("Disconnected from Stream Deck", "error");
     }
 
     function setStatus(message, kind) {

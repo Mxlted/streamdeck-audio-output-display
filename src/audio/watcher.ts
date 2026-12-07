@@ -14,7 +14,7 @@ import { POWERSHELL_WATCHER_SCRIPT } from "./watcher-script.js";
 import { getLogger } from "../utils/logger.js";
 
 export interface WatcherEvent {
-    type: "default-changed" | "device-added" | "device-removed" | "device-state";
+    type: "default-changed" | "device-added" | "device-removed" | "device-state" | "device-renamed" | "resync";
     /** 0 = eRender, 1 = eCapture. Only set on default-changed. */
     flow?: number;
     /** 0 = eConsole, 1 = eMultimedia, 2 = eCommunications. */
@@ -53,9 +53,10 @@ export class AudioWatcher {
     private readyDeferred: Deferred | null = null;
     private readyTimer: NodeJS.Timeout | null = null;
     private readyAt = 0;
+    private refreshWhenReady = false;
     private respawnAttempt = 0;
     private respawnTimer: NodeJS.Timeout | null = null;
-    private killTimer: NodeJS.Timeout | null = null;
+    private generation = 0;
     private requestCounter = 0;
     private readonly pendingRequests = new Map<string, PendingRequest>();
 
@@ -76,11 +77,13 @@ export class AudioWatcher {
             this.respawnTimer = null;
         }
 
+        const generation = this.generation;
         const operation = (async () => {
             const scriptPath = await stagePowerShellScript(
                 SCRIPT_FILE_NAME,
                 POWERSHELL_WATCHER_SCRIPT,
             );
+            if (generation !== this.generation) throw new Error("watcher start cancelled");
             getLogger().debug("Watcher", `script ready at ${scriptPath}`);
             await this.spawnAndWaitForReady(scriptPath);
         })();
@@ -89,7 +92,7 @@ export class AudioWatcher {
         try {
             await operation;
         } catch (err) {
-            if (!this.stopping && !this.child && !this.respawnTimer) {
+            if (generation === this.generation && !this.stopping && !this.child && !this.respawnTimer) {
                 this.scheduleRespawn();
             }
             throw err;
@@ -101,6 +104,10 @@ export class AudioWatcher {
     stop(): void {
         const log = getLogger();
         this.stopping = true;
+        this.generation++;
+        this.startPromise = null;
+        this.respawnAttempt = 0;
+        this.refreshWhenReady = false;
         this.currentState = "stopped";
         this.readyAt = 0;
 
@@ -124,8 +131,7 @@ export class AudioWatcher {
             /* The pipe may already be closed. */
         }
 
-        this.clearKillTimer();
-        this.killTimer = setTimeout(() => {
+        const killTimer = setTimeout(() => {
             try {
                 if (!child.killed) {
                     log.warn("Watcher", "subprocess did not exit on STOP; terminating it");
@@ -135,7 +141,8 @@ export class AudioWatcher {
                 /* The process may already have exited. */
             }
         }, STOP_GRACE_MS);
-        this.killTimer.unref();
+        killTimer.unref();
+        child.once("close", () => clearTimeout(killTimer));
     }
 
     /** Reads the default render endpoint through the persistent watcher. */
@@ -200,22 +207,29 @@ export class AudioWatcher {
 
         if (child.stdout) {
             const lines = readline.createInterface({ input: child.stdout });
-            lines.on("line", (line) => this.handleLine(line.trim()));
+            lines.on("line", (line) => {
+                if (this.child === child) this.handleLine(line.trim());
+            });
         }
 
+        child.stdin?.on("error", (err) => {
+            if (this.child === child) this.rejectPendingRequests(err);
+        });
         child.stderr?.on("data", (data) => {
             const text = String(data).trim();
             if (text) log.warn("Watcher", `stderr: ${text}`);
         });
 
         child.on("error", (err) => {
+            if (this.child !== child) return;
             log.error("Watcher", "spawn error", err);
             this.rejectReady(new Error(`watcher spawn failed: ${err.message}`));
         });
 
         child.on("close", (code, signal) => {
+            // A stopped child may exit after a replacement has registered.
+            if (this.child !== child) return;
             this.clearReadyTimer();
-            this.clearKillTimer();
             this.rejectReady(new Error(`watcher exited before READY (code=${code})`));
             this.rejectPendingRequests(new Error("watcher subprocess exited"));
 
@@ -223,7 +237,7 @@ export class AudioWatcher {
             if (uptime >= STABLE_UPTIME_MS) this.respawnAttempt = 0;
             this.readyAt = 0;
 
-            if (this.child === child) this.child = null;
+            this.child = null;
             log.warn("Watcher", `subprocess exited code=${code} signal=${signal}`);
 
             if (!this.stopping) this.scheduleRespawn();
@@ -252,6 +266,8 @@ export class AudioWatcher {
             this.readyAt = Date.now();
             this.resolveReady();
             log.info("Watcher", "subprocess ready");
+            if (this.respawnAttempt > 0 || this.refreshWhenReady) this.emitEvent({ type: "resync" });
+            this.refreshWhenReady = false;
             return;
         }
 
@@ -277,6 +293,9 @@ export class AudioWatcher {
                 return;
             case "REMOVED":
                 this.emitEvent({ type: "device-removed", deviceId: parts[1] ?? "" });
+                return;
+            case "NAME":
+                this.emitEvent({ type: "device-renamed", deviceId: parts[1] ?? "" });
                 return;
             case "STATE":
                 this.emitEvent({
@@ -332,10 +351,10 @@ export class AudioWatcher {
             await Promise.race([
                 readiness,
                 new Promise<never>((_, reject) => {
-                    timer = setTimeout(
-                        () => reject(new Error("watcher readiness deadline exceeded")),
-                        timeoutMs,
-                    );
+                    timer = setTimeout(() => {
+                        this.refreshWhenReady = true;
+                        reject(new Error("watcher readiness deadline exceeded"));
+                    }, timeoutMs);
                 }),
             ]);
         } finally {
@@ -408,11 +427,6 @@ export class AudioWatcher {
         this.readyTimer = null;
     }
 
-    private clearKillTimer(): void {
-        if (!this.killTimer) return;
-        clearTimeout(this.killTimer);
-        this.killTimer = null;
-    }
 }
 
 function createDeferred(): Deferred {

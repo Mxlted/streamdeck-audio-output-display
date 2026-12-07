@@ -30,434 +30,217 @@ interface GlobalAudioSettings extends JsonObject {
     lastDefaultOutputUpdatedAt?: number;
 }
 
+interface VisibleKey {
+    action: KeyAction<AudioDeviceSettings>;
+    settings: AudioDeviceSettings;
+    title?: string;
+}
+
 export interface AudioDeviceActionOptions {
-    detector?: AudioDetector;
+    detector?: Pick<AudioDetector, "detect">;
     onActiveDetectionCountChanged?: (activeCount: number) => void;
 }
 
 @action({ UUID: "com.nathan.defaultaudio.show" })
 export class AudioDeviceAction extends SingletonAction<AudioDeviceSettings> {
-    private readonly detector: AudioDetector;
-    private readonly onActiveDetectionCountChanged?: (activeCount: number) => void;
-    private readonly visible = new Map<string, KeyAction<AudioDeviceSettings>>();
-    private readonly visibleSettings = new Map<string, AudioDeviceSettings>();
-    private readonly activeDetectionContexts = new Set<string>();
-    private readonly renderGenerations = new Map<string, number>();
-    private refreshAllTimer: NodeJS.Timeout | null = null;
+    private readonly detector: Pick<AudioDetector, "detect">;
+    private readonly visible = new Map<string, VisibleKey>();
+    private readonly automatic = new Set<string>();
+    private refreshTimer?: NodeJS.Timeout;
 
-    private lastDetection: DetectionResult | null = null;
+    private lastDetection?: DetectionResult;
     private lastDetectionAt = 0;
-    private completedInvalidation = -1;
+    private detectionFailed = false;
     private invalidation = 0;
-    private detectionInFlight: Promise<DetectionResult> | null = null;
+    private completedInvalidation = -1;
+    private detectionInFlight?: Promise<boolean>;
 
     private globalSettings: GlobalAudioSettings = {};
-    private globalSettingsLoaded = false;
-    private globalSettingsLoad: Promise<void> | null = null;
-    private persistChain: Promise<void> = Promise.resolve();
-    private lastPersistedName = "";
-    private lastPersistedAt = 0;
+    private globalSettingsLoad?: Promise<void>;
+    private persistingCache = false;
 
-    constructor(options: AudioDeviceActionOptions = {}) {
+    constructor(private readonly options: AudioDeviceActionOptions = {}) {
         super();
         this.detector = options.detector ?? new AudioDetector();
-        this.onActiveDetectionCountChanged = options.onActiveDetectionCountChanged;
     }
 
     override onWillAppear(ev: WillAppearEvent<AudioDeviceSettings>): void {
-        const log = getLogger();
-        log.info("Action", `willAppear · context=${ev.action.id}`);
         if (!ev.action.isKey()) return;
-
-        this.visible.set(ev.action.id, ev.action);
-        this.visibleSettings.set(ev.action.id, ev.payload.settings ?? {});
-        void this.initializeVisibleKey(ev.action).catch((err) => {
-            log.warn("Action", `initial refresh failed for ${ev.action.id}`, err);
-        });
+        const key = { action: ev.action, settings: ev.payload.settings ?? {} };
+        this.visible.set(key.action.id, key);
+        this.updateKey(key);
     }
 
     override onWillDisappear(ev: WillDisappearEvent<AudioDeviceSettings>): void {
-        getLogger().info("Action", `willDisappear · context=${ev.action.id}`);
         this.visible.delete(ev.action.id);
-        this.visibleSettings.delete(ev.action.id);
-        this.renderGenerations.delete(ev.action.id);
-        this.setDetectionActive(ev.action.id, false);
+        this.setAutomatic(ev.action.id, false);
+    }
+
+    override onDidReceiveSettings(ev: DidReceiveSettingsEvent<AudioDeviceSettings>): void {
+        const key = this.visible.get(ev.action.id);
+        if (!key || key.action !== ev.action) return;
+        key.settings = ev.payload.settings ?? {};
+        this.updateKey(key);
     }
 
     override async onKeyDown(ev: KeyDownEvent<AudioDeviceSettings>): Promise<void> {
-        getLogger().info("Action", `keyDown · context=${ev.action.id}`);
-        this.invalidateDetection();
-        await this.refresh(ev.action, ev.payload.settings, true);
+        const key = this.visible.get(ev.action.id);
+        if (!key || key.action !== ev.action || !this.automatic.has(ev.action.id)) return;
+        this.invalidation++;
+        const success = await this.refreshAll();
+        if (!success && this.visible.get(ev.action.id) === key && this.automatic.has(ev.action.id)) {
+            await key.action.showAlert().catch(() => undefined);
+        }
     }
 
-    override onDidReceiveSettings(
-        ev: DidReceiveSettingsEvent<AudioDeviceSettings>,
-    ): void {
-        getLogger().info("Action", `didReceiveSettings · context=${ev.action.id}`);
-        if (!ev.action.isKey()) return;
-        if (this.visible.get(ev.action.id) !== ev.action) return;
-
-        this.visibleSettings.set(ev.action.id, ev.payload.settings ?? {});
-        this.setDetectionActive(ev.action.id, !hasCustomLabel(ev.payload.settings));
-        const generation = this.nextRenderGeneration(ev.action.id);
-        if (hasCustomLabel(ev.payload.settings)) {
-            void this.renderCustomLabel(
-                ev.action,
-                ev.payload.settings.customLabel,
-                generation,
-            );
-            return;
+    private updateKey(key: VisibleKey): void {
+        const id = key.action.id;
+        const wasAutomatic = this.automatic.has(id);
+        const automatic = !customLabel(key.settings);
+        this.setAutomatic(id, automatic);
+        void this.render(key);
+        if (automatic && !wasAutomatic) {
+            void this.hydrateCachedDevice();
+            void this.refreshAll();
         }
-
-        if (this.lastDetection) {
-            void this.renderResult(
-                ev.action,
-                ev.payload.settings,
-                this.lastDetection,
-                generation,
-            );
-            return;
-        }
-
-        void this.refresh(ev.action, ev.payload.settings, false);
     }
 
-    /** Loads a last-known device name after the SDK connection is established. */
-    async hydrateCachedDevice(): Promise<void> {
-        if (this.globalSettingsLoaded) return;
-        if (this.globalSettingsLoad) return this.globalSettingsLoad;
+    private setAutomatic(id: string, active: boolean): void {
+        if (this.automatic.has(id) === active) return;
+        if (active) {
+            // The default may have changed while the watcher was idle.
+            if (this.automatic.size === 0) this.invalidation++;
+            this.automatic.add(id);
+        } else {
+            this.automatic.delete(id);
+        }
+        this.options.onActiveDetectionCountChanged?.(this.automatic.size);
+    }
 
-        const operation = this.loadCachedDevice();
-        this.globalSettingsLoad = operation;
+    scheduleRefreshAll(): void {
+        if (!this.automatic.size) return;
+        clearTimeout(this.refreshTimer);
+        this.refreshTimer = setTimeout(() => {
+            this.refreshTimer = undefined;
+            this.invalidation++;
+            void this.refreshAll();
+        }, REFRESH_DEBOUNCE_MS);
+        this.refreshTimer.unref();
+    }
+
+    private async refreshAll(): Promise<boolean> {
+        if (!this.automatic.size) return true;
+        if (this.detectionInFlight) return this.detectionInFlight;
+        if (this.completedInvalidation === this.invalidation &&
+            Date.now() - this.lastDetectionAt <= MEMORY_CACHE_MS) return true;
+
+        this.detectionInFlight = this.detectAndRender();
+        return this.detectionInFlight;
+    }
+
+    private async detectAndRender(): Promise<boolean> {
         try {
-            await operation;
-        } finally {
-            if (this.globalSettingsLoad === operation) this.globalSettingsLoad = null;
-        }
-    }
+            while (this.automatic.size) {
+                const version = this.invalidation;
+                try {
+                    const result = await this.detector.detect();
+                    if (version !== this.invalidation) continue;
+                    this.lastDetection = result;
+                    this.lastDetectionAt = Date.now();
+                    this.completedInvalidation = version;
+                    this.detectionFailed = false;
+                    void this.persistCache();
+                } catch (err) {
+                    if (version !== this.invalidation) continue;
+                    this.detectionFailed = true;
+                    const detail = err instanceof DetectionError ? err.causes.join(" | ") : err;
+                    getLogger().warn("Action", "default output detection failed", detail);
+                }
 
-    private async loadCachedDevice(): Promise<void> {
-        try {
-            const settings = await streamDeck.settings.getGlobalSettings<GlobalAudioSettings>();
-            this.globalSettings = settings;
-            this.globalSettingsLoaded = true;
-
-            const name = settings.lastDefaultOutputName?.trim() ?? "";
-            const updatedAt = Number(settings.lastDefaultOutputUpdatedAt ?? 0);
-            const cachedAt = Number.isFinite(updatedAt) ? updatedAt : 0;
-            const hasLiveDetection =
-                this.lastDetection !== null && this.lastDetection.source !== "cache";
-            if (!hasLiveDetection) {
-                this.lastPersistedName = name;
-                this.lastPersistedAt = cachedAt;
+                await this.renderAutomaticKeys();
+                if (version === this.invalidation) return !this.detectionFailed;
             }
+            return true;
+        } finally {
+            this.detectionInFlight = undefined;
+        }
+    }
 
-            if (
-                !this.lastDetection &&
-                name &&
-                cachedAt > 0 &&
-                Date.now() - cachedAt <= PERSISTED_CACHE_MAX_AGE_MS
-            ) {
-                this.lastDetection = { name, source: "cache" };
-                this.lastDetectionAt = cachedAt;
-                getLogger().info("Action", `loaded cached device name: "${name}"`);
+    private async renderAutomaticKeys(): Promise<void> {
+        await Promise.all(Array.from(this.automatic, (id) => this.render(this.visible.get(id)!)));
+    }
+
+    private async render(key: VisibleKey): Promise<void> {
+        const { settings } = key;
+        const label = customLabel(settings);
+        let title = this.detectionFailed ? "Unknown" : "…";
+        if (label) {
+            title = wrapForKey(label);
+        } else if (this.lastDetection) {
+            title = wrapForKey(shortenDeviceName(this.lastDetection.name, {
+                maxLength: settings.maxLength,
+                aggressive: settings.aggressiveShorten ?? true,
+                style: settings.nameStyle ?? "role",
+            }));
+        }
+
+        if (key.title === title) return;
+        key.title = title;
+        try {
+            await key.action.setTitle(title);
+        } catch (err) {
+            if (key.title === title) key.title = undefined;
+            getLogger().warn("Action", `setTitle failed for ${key.action.id}`, err);
+        }
+    }
+
+    private hydrateCachedDevice(): Promise<void> {
+        return this.globalSettingsLoad ??= this.loadCache();
+    }
+
+    private async loadCache(): Promise<void> {
+        try {
+            this.globalSettings = await streamDeck.settings.getGlobalSettings<GlobalAudioSettings>();
+            const name = this.globalSettings.lastDefaultOutputName;
+            const age = Date.now() - Number(this.globalSettings.lastDefaultOutputUpdatedAt);
+            if (!this.lastDetection && typeof name === "string" && name.trim() &&
+                age >= 0 && age <= PERSISTED_CACHE_MAX_AGE_MS) {
+                this.lastDetection = { name: name.trim(), source: "cache" };
+                await this.renderAutomaticKeys();
             }
         } catch (err) {
-            this.globalSettingsLoaded = true;
             getLogger().warn("Action", "failed to load cached device name", err);
         }
     }
 
-    private async initializeVisibleKey(
-        key: KeyAction<AudioDeviceSettings>,
-    ): Promise<void> {
-        // Global settings are cheap and local. Loading them before starting the
-        // watcher avoids immediate cold-start subprocess pressure and lets a
-        // cached title render first during Stream Deck startup.
-        await this.hydrateCachedDevice();
-        if (this.visible.get(key.id) !== key) return;
-
-        const settings = this.visibleSettings.get(key.id) ?? {};
-        this.setDetectionActive(key.id, !hasCustomLabel(settings));
-        await this.refresh(key, settings, false);
-    }
-
-    scheduleRefreshAll(): void {
-        if (this.refreshAllTimer) clearTimeout(this.refreshAllTimer);
-        this.refreshAllTimer = setTimeout(() => {
-            this.refreshAllTimer = null;
-            this.invalidateDetection();
-            void this.refreshAll();
-        }, REFRESH_DEBOUNCE_MS);
-        this.refreshAllTimer.unref();
-    }
-
-    async refreshAll(): Promise<void> {
-        if (this.visible.size === 0) return;
-        const log = getLogger();
-
-        const settingsResults = await Promise.allSettled(
-            Array.from(this.visible.values(), async (action) => ({
-                action,
-                settings: await action.getSettings<AudioDeviceSettings>(),
-                generation: this.nextRenderGeneration(action.id),
-            })),
-        );
-
-        const entries = settingsResults.flatMap((result) => {
-            if (result.status === "fulfilled") return [result.value];
-            log.warn("Action", "refreshAll: getSettings failed", result.reason);
-            return [];
-        });
-        if (entries.length === 0) return;
-
-        const automaticEntries = entries.filter(({ settings }) => !hasCustomLabel(settings));
-        const customEntries = entries.filter(({ settings }) => hasCustomLabel(settings));
-
-        await Promise.allSettled(
-            customEntries.map(({ action, settings, generation }) =>
-                this.renderCustomLabel(
-                    action,
-                    settings.customLabel as string,
-                    generation,
-                ),
-            ),
-        );
-        if (automaticEntries.length === 0) return;
-
-        let result: DetectionResult;
+    private async persistCache(): Promise<void> {
+        if (this.persistingCache) return;
+        this.persistingCache = true;
         try {
-            result = await this.requestDetection();
-        } catch (err) {
-            logDetectionFailure("refreshAll", err);
-            if (!this.lastDetection) {
-                await Promise.allSettled(
-                    automaticEntries.map(({ action, generation }) =>
-                        this.renderDetectionFailure(action, generation, false),
-                    ),
-                );
-            }
-            return;
-        }
-
-        await Promise.allSettled(
-            automaticEntries.map(({ action, settings, generation }) =>
-                this.renderResult(action, settings, result, generation),
-            ),
-        );
-    }
-
-    private async refresh(
-        key: KeyAction<AudioDeviceSettings>,
-        settings: AudioDeviceSettings | undefined,
-        showAlertOnFailure: boolean,
-    ): Promise<void> {
-        const generation = this.nextRenderGeneration(key.id);
-
-        if (hasCustomLabel(settings)) {
-            await this.renderCustomLabel(key, settings.customLabel, generation);
-            return;
-        }
-
-        if (this.lastDetection) {
-            await this.renderResult(key, settings, this.lastDetection, generation);
-        } else {
-            await this.safeSetTitle(key, "…", generation);
-        }
-
-        try {
-            const result = await this.requestDetection();
-            await this.renderResult(key, settings, result, generation);
-        } catch (err) {
-            logDetectionFailure("refresh", err);
-            if (!this.lastDetection) {
-                await this.renderDetectionFailure(key, generation, showAlertOnFailure);
-            } else if (showAlertOnFailure && this.isCurrentRender(key, generation)) {
-                await key.showAlert().catch(() => undefined);
-            }
-        }
-    }
-
-    /**
-     * Shares one detection across callers. If an endpoint event invalidates an
-     * in-flight read, exactly one follow-up read runs before callers complete.
-     */
-    private async requestDetection(): Promise<DetectionResult> {
-        const targetInvalidation = this.invalidation;
-        if (
-            this.lastDetection &&
-            this.completedInvalidation >= targetInvalidation &&
-            Date.now() - this.lastDetectionAt <= MEMORY_CACHE_MS
-        ) {
-            return this.lastDetection;
-        }
-
-        if (this.detectionInFlight) {
-            await this.detectionInFlight;
-            if (this.completedInvalidation < targetInvalidation) {
-                return this.requestDetection();
-            }
-            if (!this.lastDetection) throw new Error("detection completed without a result");
-            return this.lastDetection;
-        }
-
-        const operationVersion = this.invalidation;
-        const operation = this.detector.detect().then((result) => {
-            this.lastDetection = result;
-            this.lastDetectionAt = Date.now();
-            this.completedInvalidation = operationVersion;
-            this.queuePersistedCache(result.name);
-            return result;
-        });
-        this.detectionInFlight = operation;
-
-        let result: DetectionResult;
-        try {
-            result = await operation;
-        } finally {
-            if (this.detectionInFlight === operation) this.detectionInFlight = null;
-        }
-
-        if (this.invalidation > operationVersion) return this.requestDetection();
-        return result;
-    }
-
-    private invalidateDetection(): void {
-        this.invalidation++;
-    }
-
-    private setDetectionActive(contextId: string, active: boolean): void {
-        const wasActive = this.activeDetectionContexts.has(contextId);
-        if (active === wasActive) return;
-
-        if (active) this.activeDetectionContexts.add(contextId);
-        else this.activeDetectionContexts.delete(contextId);
-        this.onActiveDetectionCountChanged?.(this.activeDetectionContexts.size);
-    }
-
-    private queuePersistedCache(name: string): void {
-        const now = Date.now();
-        if (
-            name === this.lastPersistedName &&
-            now - this.lastPersistedAt < PERSIST_MIN_INTERVAL_MS
-        ) {
-            return;
-        }
-
-        this.lastPersistedName = name;
-        this.lastPersistedAt = now;
-        const persistName = name;
-        const persistAt = now;
-        this.persistChain = this.persistChain
-            .catch(() => undefined)
-            .then(async () => {
-                if (!this.globalSettingsLoaded) {
-                    try {
-                        this.globalSettings =
-                            await streamDeck.settings.getGlobalSettings<GlobalAudioSettings>();
-                    } catch {
-                        this.globalSettings = {};
-                    }
-                    this.globalSettingsLoaded = true;
-                }
-
-                this.globalSettings = {
+            await this.hydrateCachedDevice();
+            // A slow settings response only needs the most recent live result.
+            while (this.lastDetection) {
+                const name = this.lastDetection.name;
+                const updatedAt = this.lastDetectionAt;
+                const elapsed = updatedAt - Number(this.globalSettings.lastDefaultOutputUpdatedAt);
+                if (this.globalSettings.lastDefaultOutputName === name &&
+                    elapsed >= 0 && elapsed < PERSIST_MIN_INTERVAL_MS) return;
+                const settings = {
                     ...this.globalSettings,
-                    lastDefaultOutputName: persistName,
-                    lastDefaultOutputUpdatedAt: persistAt,
+                    lastDefaultOutputName: name,
+                    lastDefaultOutputUpdatedAt: updatedAt,
                 };
-                await streamDeck.settings.setGlobalSettings(this.globalSettings);
-                this.lastPersistedName = persistName;
-                this.lastPersistedAt = persistAt;
-            })
-            .catch((err) => {
-                getLogger().warn("Action", "failed to persist cached device name", err);
-            });
-    }
-
-    private async renderCustomLabel(
-        key: KeyAction<AudioDeviceSettings>,
-        customLabel: string,
-        generation: number,
-    ): Promise<void> {
-        await this.safeSetTitle(key, wrapForKey(customLabel.trim()), generation);
-    }
-
-    private async renderResult(
-        key: KeyAction<AudioDeviceSettings>,
-        settings: AudioDeviceSettings | undefined,
-        result: DetectionResult,
-        generation: number,
-    ): Promise<void> {
-        if (!this.isCurrentRender(key, generation)) return;
-        const shortened = shortenDeviceName(result.name, {
-            maxLength: settings?.maxLength,
-            aggressive: settings?.aggressiveShorten ?? true,
-            style: settings?.nameStyle ?? "role",
-        });
-
-        try {
-            await key.setTitle(wrapForKey(shortened));
-            if (!this.isCurrentRender(key, generation)) return;
-            await key.setState(0);
+                await streamDeck.settings.setGlobalSettings(settings);
+                this.globalSettings = settings;
+            }
         } catch (err) {
-            getLogger().warn("Action", `render failed for ${key.id}`, err);
+            getLogger().warn("Action", "failed to persist cached device name", err);
+        } finally {
+            this.persistingCache = false;
         }
-    }
-
-    private async renderDetectionFailure(
-        key: KeyAction<AudioDeviceSettings>,
-        generation: number,
-        showAlert: boolean,
-    ): Promise<void> {
-        if (!this.isCurrentRender(key, generation)) return;
-        try {
-            await key.setTitle("Unknown");
-            if (showAlert && this.isCurrentRender(key, generation)) await key.showAlert();
-        } catch {
-            /* The action may have disappeared. */
-        }
-    }
-
-    private async safeSetTitle(
-        key: KeyAction<AudioDeviceSettings>,
-        title: string,
-        generation: number,
-    ): Promise<void> {
-        if (!this.isCurrentRender(key, generation)) return;
-        try {
-            await key.setTitle(title);
-            if (this.isCurrentRender(key, generation)) await key.setState(0);
-        } catch {
-            /* The action may have disappeared. */
-        }
-    }
-
-    private nextRenderGeneration(contextId: string): number {
-        const next = (this.renderGenerations.get(contextId) ?? 0) + 1;
-        this.renderGenerations.set(contextId, next);
-        return next;
-    }
-
-    private isCurrentRender(
-        key: KeyAction<AudioDeviceSettings>,
-        generation: number,
-    ): boolean {
-        return (
-            this.visible.get(key.id) === key &&
-            this.renderGenerations.get(key.id) === generation
-        );
     }
 }
 
-function hasCustomLabel(
-    settings: AudioDeviceSettings | undefined,
-): settings is AudioDeviceSettings & { customLabel: string } {
-    return typeof settings?.customLabel === "string" && settings.customLabel.trim().length > 0;
-}
-
-function logDetectionFailure(scope: string, err: unknown): void {
-    const message =
-        err instanceof DetectionError ? err.causes.join(" | ") : err instanceof Error ? err.message : String(err);
-    getLogger().error("Action", `${scope}: detection failed`, message);
+function customLabel(settings: AudioDeviceSettings): string {
+    return typeof settings.customLabel === "string" ? settings.customLabel.trim() : "";
 }

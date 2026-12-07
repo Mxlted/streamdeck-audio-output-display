@@ -25,20 +25,11 @@ streamDeck.settings.useExperimentalMessageIdentifiers = true;
 let watcherIdleTimer: NodeJS.Timeout | null = null;
 let audioAction!: AudioDeviceAction;
 let shuttingDown = false;
+let needsWatcher = false;
 
 const watcher = new AudioWatcher((ev) => {
-    if (ev.type === "default-changed") {
-        if (ev.flow === undefined || ev.flow === 0) audioAction.scheduleRefreshAll();
-        return;
-    }
-
-    if (
-        ev.type === "device-added" ||
-        ev.type === "device-removed" ||
-        ev.type === "device-state"
-    ) {
-        audioAction.scheduleRefreshAll();
-    }
+    if (ev.type === "default-changed" && (ev.flow !== 0 || ev.role === 2)) return;
+    audioAction.scheduleRefreshAll();
 });
 
 const detector = new AudioDetector((timeoutMs) =>
@@ -48,8 +39,9 @@ const detector = new AudioDetector((timeoutMs) =>
 audioAction = new AudioDeviceAction({
     detector,
     onActiveDetectionCountChanged: (activeCount) => {
-        if (shuttingDown) return;
-        if (activeCount > 0) {
+        if (shuttingDown || needsWatcher === (activeCount > 0)) return;
+        needsWatcher = activeCount > 0;
+        if (needsWatcher) {
             if (watcherIdleTimer) {
                 clearTimeout(watcherIdleTimer);
                 watcherIdleTimer = null;
@@ -111,7 +103,6 @@ async function main(): Promise<void> {
     }
 
     log.info("plugin", "connected to Stream Deck");
-    void audioAction.hydrateCachedDevice();
 }
 
 void main();

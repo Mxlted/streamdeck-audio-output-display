@@ -2,14 +2,16 @@
     "use strict";
 
     const select = document.getElementById("deviceSelect");
+    const roleScope = document.getElementById("roleScope");
     const refreshButton = document.getElementById("refreshDevices");
     const status = document.getElementById("status");
     let settings = {};
-    let devices = [];
+    let devices;
 
     const connection = new window.StreamDeckPIConnection({
         onOpen: (initialSettings) => {
-            settings = initialSettings;
+            applySettings(initialSettings);
+            roleScope.disabled = false;
             requestDevices();
         },
         onMessage: handleMessage,
@@ -24,35 +26,53 @@
         actionInfo,
     ) => connection.connect(port, propertyInspectorUUID, registerEvent, actionInfo);
 
-    refreshButton.addEventListener("click", requestDevices);
+    refreshButton.addEventListener("click", () => requestDevices(true));
+    roleScope.addEventListener("change", () => {
+        save({ ...settings, roleScope: roleScope.value });
+    });
     select.addEventListener("change", () => {
         const option = select.selectedOptions[0];
         if (!option?.value) return;
 
-        settings = {
+        const updated = {
             ...settings,
             selectedDeviceId: option.value,
             selectedDeviceName: option.dataset.name || "",
         };
-        delete settings.fallbackDeviceId;
-        delete settings.targetName;
-        connection.setSettings(settings);
-        setStatus("Selection saved", "ok");
+        delete updated.fallbackDeviceId;
+        delete updated.targetName;
+        save(updated);
     });
 
-    function requestDevices() {
+    function save(updated) {
+        if (connection.setSettings(updated)) {
+            settings = updated;
+            setStatus("Selection saved", "ok");
+        } else {
+            applySettings(settings);
+            setStatus("Disconnected from Stream Deck", "error");
+        }
+    }
+
+    function applySettings(next) {
+        settings = next;
+        roleScope.value = ["standard", "communications"].includes(settings.roleScope) ? settings.roleScope : "all";
+        if (devices) renderDevices();
+    }
+
+    function requestDevices(force = false) {
+        devices = undefined;
         select.disabled = true;
         refreshButton.disabled = true;
         setStatus("Loading devices…", "");
-        if (!connection.sendToPlugin({ type: "list-devices" })) {
+        if (!connection.sendToPlugin({ type: "list-devices", force })) {
             setStatus("Not connected to Stream Deck", "error");
         }
     }
 
     function handleMessage(message) {
         if (message.event === "didReceiveSettings") {
-            settings = message.payload?.settings ?? {};
-            renderDevices();
+            applySettings(message.payload?.settings ?? {});
             return;
         }
         if (message.event !== "sendToPropertyInspector") return;
@@ -63,6 +83,7 @@
             renderDevices();
             setStatus(`${devices.length} active device${devices.length === 1 ? "" : "s"}`, "ok");
         } else if (payload?.type === "device-list-error") {
+            devices = undefined;
             select.disabled = true;
             refreshButton.disabled = false;
             select.replaceChildren(new Option("Unable to load devices", ""));
@@ -76,46 +97,47 @@
 
         const selectedId = settings.selectedDeviceId || settings.fallbackDeviceId || "";
         const selectedName = settings.selectedDeviceName || settings.targetName || "";
-        if (devices.length === 0) {
-            select.disabled = true;
-            select.append(new Option("No active devices", ""));
-            return;
-        }
 
         const nameCounts = new Map();
         for (const device of devices) {
-            nameCounts.set(device.name, (nameCounts.get(device.name) || 0) + 1);
+            const name = device.name.toLowerCase();
+            nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
         }
 
         const nameIndexes = new Map();
-        let matchedSelection = false;
-        select.append(new Option("Choose a device", ""));
+        select.append(new Option(devices.length ? "Choose a device" : "No active devices", ""));
+        const name = selectedName.toLowerCase();
+        const selected = devices.find((d) => d.id.toLowerCase() === selectedId.toLowerCase()) ||
+            (nameCounts.get(name) === 1 && devices.find((d) => d.name.toLowerCase() === name));
 
         for (const device of devices) {
-            const nextIndex = (nameIndexes.get(device.name) || 0) + 1;
-            nameIndexes.set(device.name, nextIndex);
-            const duplicate = (nameCounts.get(device.name) || 0) > 1;
-            const option = new Option(
-                duplicate ? `${device.name} #${nextIndex}` : device.name,
-                device.id,
-            );
+            const name = device.name.toLowerCase();
+            const nextIndex = (nameIndexes.get(name) || 0) + 1;
+            nameIndexes.set(name, nextIndex);
+            const label = nameCounts.get(name) > 1 ? `${device.name} #${nextIndex}` : device.name;
+            const defaults = describeDefaults(device.defaultRoles || []);
+            const option = new Option(defaults ? `${label} (${defaults})` : label, device.id);
             option.dataset.name = device.name;
-            if (
-                device.id === selectedId ||
-                (!selectedId && selectedName && device.name === selectedName)
-            ) {
-                option.selected = true;
-                matchedSelection = true;
-            }
+            option.selected = device === selected;
             select.append(option);
         }
 
-        if (!matchedSelection && selectedName) {
-            const missing = new Option(`${selectedName} (disconnected)`, selectedId, true, true);
+        if (!selected && (selectedName || selectedId)) {
+            const reason = nameCounts.get(name) > 1 ? "choose a matching device" : "disconnected";
+            const missing = new Option(`${selectedName || "Saved device"} (${reason})`, selectedId, true, true);
             missing.disabled = true;
             select.append(missing);
         }
-        select.disabled = false;
+        select.disabled = devices.length === 0;
+    }
+
+    function describeDefaults(roles) {
+        const labels = [];
+        if (roles.includes(0) && roles.includes(1)) labels.push("standard");
+        else if (roles.includes(0)) labels.push("system");
+        else if (roles.includes(1)) labels.push("media");
+        if (roles.includes(2)) labels.push("communications");
+        return labels.length ? `default: ${labels.join(" + ")}` : "";
     }
 
     function setStatus(message, kind) {

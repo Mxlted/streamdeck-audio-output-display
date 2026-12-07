@@ -13,13 +13,13 @@ The displayed name stays in sync without polling: a long-running PowerShell + C#
 ### Features
 
 - Shows the current default Windows audio output device on the key.
-- Sets a configured output or input device as both the normal default and the communications default.
-- Setter actions show a dropdown of currently available devices; output actions list output devices and input actions list input devices.
+- Each input or output switch key can change the standard default, the communications default, or both. Existing keys use both.
+- The device picker lists active devices and marks their current Windows roles. A saved device stays identifiable when unplugged.
 - Setter actions save both endpoint ID and friendly name. The active endpoint ID is authoritative; exact friendly-name matching recovers from ID changes after a replug or driver update.
-- Reactive updates: the key refreshes automatically when Windows changes the default device, when devices are added or removed, or when device state changes.
-- Press the key at any time to force a manual re-detect.
+- Display keys refresh when Windows changes the default output, renames an endpoint, or reports a connection or device state change.
+- Press any automatic display key to refresh all visible output displays.
 - Burst events (e.g. unplugging a headset, which fires several callbacks back-to-back) are coalesced into one detect via a 250 ms debounce.
-- Concurrent appearance, settings, key, and watcher refreshes share one in-flight detection. If an endpoint changes during that read, exactly one follow-up read runs.
+- Visible keys share one device read and use their current display settings. Stream Deck receives a title update only when the text changes.
 - The last successful output name is cached in Stream Deck global settings, rendered immediately after restart, and refreshed in the background.
 - Display action property inspector options:
   - `customLabel`: override the auto-detected name with a fixed string.
@@ -29,13 +29,11 @@ The displayed name stays in sync without polling: a long-running PowerShell + C#
     - `role` (default): show only the role part, e.g. `Speakers`.
     - `model`: show only the driver/model part, e.g. `Realtek(R) Audio`.
     - `full`: show both, cleaned up.
-- Setter action property inspector:
-  - One device dropdown populated from the currently active Windows input or output endpoints.
 - Detection strategy with one overall 5-second deadline:
   1. Request the current friendly name from the persistent watcher.
   2. Fall back to one-shot PowerShell + embedded C# Core Audio COM.
   3. Use a bounded, best-effort Registry fallback as the final option.
-- Cached global settings are hydrated before the first automatic display key starts the watcher, reducing cold-start pressure on Stream Deck.
+- The startup cache loads alongside live detection, so a delayed settings reply cannot hold up the first reading.
 - The watcher runs only while at least one display key needs automatic detection (custom-label keys do not start it), must emit `READY` within 7 seconds, stops after 30 idle seconds, and auto-respawns with 1, 2, 5, 10, and 30-second backoff.
 - Child-process output is capped, and Windows system executables are launched by absolute path.
 - File logging defaults to `INFO`; set `DEFAULT_AUDIO_DEBUG=1` for custom debug logs and SDK trace logs.
@@ -74,7 +72,15 @@ This is the recommended path for everyday users.
    - **Aggressive shorten** to strip driver suffixes.
    - **Name style** to pick `role`, `model`, or `full`.
 
-For setter actions, pick the device from the dropdown. Pressing the key sets that device for all Windows audio roles, including communications.
+For **Set Default Output** or **Set Default Input**, choose a **Device** and use **Change** to choose which defaults the key sets.
+
+| Change | Windows roles |
+| --- | --- |
+| Standard + communications (default) | System audio, media and calls |
+| Standard only | System audio and media |
+| Communications only | Calls in apps that use the Windows communications default |
+
+For example, set a speaker key to **Standard only** to play music through speakers while your calls continue through a headset. **Refresh devices** rescans Windows after you plug in a device. If a switch fails, the key shows an alert and keeps its configured label.
 
 ## Build from source
 
@@ -168,6 +174,8 @@ src/
   actions/audio-device.ts    The Stream Deck action class (key lifecycle, refresh logic, debounced refreshAll).
   actions/set-default-device.ts Stream Deck actions for setting default output/input devices.
   audio/detector.ts          Watcher-first detector with bounded fallbacks.
+  audio/core-audio.ts        Core Audio declarations and friendly-name reader shared by the Windows helpers.
+  audio/registry-output.ts   Best-effort output lookup using active endpoints and console-role priorities.
   audio/default-device-setter.ts PowerShell-backed runner for setting default endpoints.
   audio/process-runner.ts    Bounded child-process runner and Windows executable paths.
   audio/powershell-script.ts One-shot detection PowerShell + C# COM script payload.

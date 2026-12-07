@@ -21,10 +21,10 @@ import type { JsonObject, JsonValue } from "@elgato/utils";
 
 import {
     AudioDefaultDeviceSetter,
-    SetDefaultDeviceError,
     type AudioEndpointFlow,
     type AudioEndpointDevice,
     type SetDefaultDeviceResult,
+    type RoleScope,
 } from "../audio/default-device-setter.js";
 import { wrapForKey } from "../utils/name-shortener.js";
 import { getLogger } from "../utils/logger.js";
@@ -34,6 +34,8 @@ export interface SetDefaultDeviceSettings extends JsonObject {
     selectedDeviceName?: string;
     /** Endpoint ID chosen from the property inspector; authoritative while active. */
     selectedDeviceId?: string;
+    /** Which Windows default roles this key changes. Older keys switch all three. */
+    roleScope?: RoleScope;
     /** Older settings retained for migration from the previous text-field PI. */
     targetName?: string;
     fallbackDeviceId?: string;
@@ -47,6 +49,7 @@ interface DeviceListErrorPayload extends JsonObject {
 interface DeviceListItemPayload extends JsonObject {
     id: string;
     name: string;
+    defaultRoles: number[];
 }
 
 interface DeviceListPayload extends JsonObject {
@@ -56,6 +59,7 @@ interface DeviceListPayload extends JsonObject {
 
 interface ListDevicesRequest extends JsonObject {
     type: "list-devices";
+    force?: boolean;
 }
 
 const DEVICE_LIST_CACHE_MS = 2000;
@@ -65,10 +69,15 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
     protected abstract readonly idleTitle: string;
     protected abstract readonly logScope: string;
 
-    private readonly setter = new AudioDefaultDeviceSetter();
-    private readonly activeContexts = new Set<string>();
+    private switchQueue: Promise<void> = Promise.resolve();
+    private inspectorRequest = 0;
+    private lastPress?: { context: string; name: string; id: string; scope: RoleScope };
     private deviceListCache: { devices: AudioEndpointDevice[]; updatedAt: number } | null = null;
     private deviceListInFlight: Promise<AudioEndpointDevice[]> | null = null;
+
+    constructor(private readonly setter: Pick<AudioDefaultDeviceSetter, "setDefault" | "listDevices"> = new AudioDefaultDeviceSetter()) {
+        super();
+    }
 
     override async onWillAppear(
         ev: WillAppearEvent<SetDefaultDeviceSettings>,
@@ -100,7 +109,7 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
         ev: SendToPluginEvent<JsonValue, SetDefaultDeviceSettings>,
     ): Promise<void> {
         if (!isListDevicesRequest(ev.payload)) return;
-        await this.sendDeviceListToInspector(ev.action);
+        await this.sendDeviceListToInspector(ev.action, ev.payload.force === true);
     }
 
     override async onKeyDown(
@@ -116,7 +125,12 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             `keyDown · context=${ev.action.id} · targetName="${targetName}"`,
         );
 
-        if (this.activeContexts.has(ev.action.id)) {
+        const press = {
+            context: ev.action.id, name: targetName, id: fallbackDeviceId, scope: settings.roleScope ?? "all",
+        };
+        const last = this.lastPress;
+        if (last && last.context === press.context && last.name === press.name &&
+            last.id === press.id && last.scope === press.scope) {
             log.warn(this.logScope, `ignored duplicate keyDown for ${ev.action.id}`);
             return;
         }
@@ -131,60 +145,50 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             return;
         }
 
-        // Claim the context before the first await so rapid repeated key-down
-        // events cannot both cross the duplicate-operation guard.
-        this.activeContexts.add(ev.action.id);
+        // Preserve press order across keys for the same flow. Input and output
+        // use separate action instances and can switch independently.
+        const switchDevice = this.switchQueue.then(() => this.setter.setDefault({
+            flow: this.flow, targetName, fallbackDeviceId, roleScope: press.scope,
+        }));
+        this.switchQueue = switchDevice.then(() => undefined, () => undefined);
+        this.lastPress = press;
         try {
-            try {
-                await ev.action.setTitle("...");
-            } catch {
-                /* ignore */
-            }
-
-            let result: SetDefaultDeviceResult;
-            try {
-                result = await this.setter.setDefault({
-                    flow: this.flow,
-                    targetName,
-                    fallbackDeviceId,
-                });
-            } catch (err) {
-                const message =
-                    err instanceof SetDefaultDeviceError || err instanceof Error
-                        ? err.message
-                        : String(err);
-                log.error(this.logScope, `set default failed: ${message}`, err);
-                try {
-                    await ev.action.setTitle("Failed");
-                    await ev.action.showAlert();
-                } catch {
-                    /* The key may have disappeared. */
-                }
-                return;
-            }
-
-            log.info(
-                this.logScope,
-                `set default succeeded · device="${result.name}" · matchedBy=${result.matchedBy}`,
-            );
-
-            // The system operation already succeeded. A settings persistence
-            // failure must not incorrectly present the switch itself as failed.
-            try {
-                await ev.action.setSettings({
-                    selectedDeviceName: result.name,
-                    selectedDeviceId: result.deviceId,
-                });
-            } catch (err) {
-                log.warn(this.logScope, "device switched but settings persistence failed", err);
-            }
-
-            await this.renderSuccess(ev.action, settings, result.name);
-            await ev.action.showOk().catch(() => undefined);
+            const result = await switchDevice;
             this.deviceListCache = null;
+            this.deviceListInFlight = null;
+            log.info(this.logScope, `set default succeeded · device="${result.name}" · matchedBy=${result.matchedBy}`);
+            await ev.action.showOk().catch(() => undefined);
+            if (settings.selectedDeviceName !== result.name || settings.selectedDeviceId !== result.deviceId) {
+                await this.saveRecoveredDevice(ev.action, settings, result).catch((err) => {
+                    log.warn(this.logScope, "device switched but settings persistence failed", err);
+                });
+            }
+            const inspector = streamDeck.ui.action;
+            if (inspector) void this.sendDeviceListToInspector(inspector).catch((err) => {
+                log.warn(this.logScope, "unable to refresh the device picker", err);
+            });
+        } catch (err) {
+            log.error(this.logScope, "set default failed", err);
+            await ev.action.showAlert().catch(() => undefined);
         } finally {
-            this.activeContexts.delete(ev.action.id);
+            if (this.lastPress === press) this.lastPress = undefined;
         }
+    }
+
+    private async saveRecoveredDevice(
+        key: KeyAction<SetDefaultDeviceSettings>,
+        original: SetDefaultDeviceSettings,
+        result: SetDefaultDeviceResult,
+    ): Promise<void> {
+        const latest = await key.getSettings();
+        // The inspector can select another device while Windows is switching.
+        if (getSelectedDeviceId(latest) !== getSelectedDeviceId(original) ||
+            getSelectedDeviceName(latest) !== getSelectedDeviceName(original)) return;
+        const updated = { ...latest, selectedDeviceName: result.name, selectedDeviceId: result.deviceId };
+        delete updated.fallbackDeviceId;
+        delete updated.targetName;
+        await key.setSettings(updated);
+        await this.renderIdle(key, updated);
     }
 
     private async renderIdle(
@@ -194,21 +198,6 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
         const title = this.formatTitle(getSelectedDeviceName(settings), this.idleTitle);
         try {
             await key.setTitle(title);
-            await key.setState(0);
-        } catch (err) {
-            getLogger().warn(this.logScope, `setTitle failed for ${key.id}`, err);
-        }
-    }
-
-    private async renderSuccess(
-        key: KeyAction<SetDefaultDeviceSettings>,
-        _settings: SetDefaultDeviceSettings | undefined,
-        deviceName: string,
-    ): Promise<void> {
-        const title = this.formatTitle(deviceName, this.idleTitle);
-        try {
-            await key.setTitle(title);
-            await key.setState(0);
         } catch (err) {
             getLogger().warn(this.logScope, `setTitle failed for ${key.id}`, err);
         }
@@ -223,7 +212,8 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
     }
 
     private async sendDeviceListToInspector(
-        actionInstance: Action<SetDefaultDeviceSettings>,
+        actionInstance: Pick<Action, "id" | "manifestId">,
+        force = false,
     ): Promise<void> {
         const log = getLogger();
         const inspectorAction = streamDeck.ui.action;
@@ -235,18 +225,16 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             return;
         }
 
+        const request = ++this.inspectorRequest;
         let payload: DeviceListPayload | DeviceListErrorPayload;
         try {
-            const devices = await this.getDeviceList();
+            const devices = await this.getDeviceList(force);
             payload = {
                 type: "device-list",
-                devices: devices.map(toDeviceListItemPayload),
+                devices: devices.map(({ id, name, defaultRoles }) => ({ id, name, defaultRoles })),
             };
         } catch (err) {
-            const message =
-                err instanceof SetDefaultDeviceError || err instanceof Error
-                    ? err.message
-                    : String(err);
+            const message = err instanceof Error ? err.message : String(err);
             log.error(this.logScope, `device list failed: ${message}`, err);
             payload = {
                 type: "device-list-error",
@@ -254,7 +242,7 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             };
         }
 
-        if (streamDeck.ui.action?.id !== actionInstance.id) return;
+        if (request !== this.inspectorRequest || streamDeck.ui.action?.id !== actionInstance.id) return;
 
         try {
             await streamDeck.ui.sendToPropertyInspector(payload);
@@ -263,21 +251,22 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
         }
     }
 
-    private async getDeviceList(): Promise<AudioEndpointDevice[]> {
+    private async getDeviceList(force: boolean): Promise<AudioEndpointDevice[]> {
+        if (this.deviceListInFlight) return this.deviceListInFlight;
         const now = Date.now();
         if (
-            this.deviceListCache &&
+            !force && this.deviceListCache &&
             now - this.deviceListCache.updatedAt <= DEVICE_LIST_CACHE_MS
         ) {
             return this.deviceListCache.devices;
         }
-        if (this.deviceListInFlight) return this.deviceListInFlight;
-
         const operation = this.setter.listDevices(this.flow).then((devices) => {
             const sorted = [...devices].sort(
                 (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
             );
-            this.deviceListCache = { devices: sorted, updatedAt: Date.now() };
+            if (this.deviceListInFlight === operation) {
+                this.deviceListCache = { devices: sorted, updatedAt: Date.now() };
+            }
             return sorted;
         });
         this.deviceListInFlight = operation;
@@ -287,13 +276,6 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             if (this.deviceListInFlight === operation) this.deviceListInFlight = null;
         }
     }
-}
-
-function toDeviceListItemPayload(device: AudioEndpointDevice): DeviceListItemPayload {
-    return {
-        id: device.id,
-        name: device.name,
-    };
 }
 
 @action({ UUID: "com.nathan.defaultaudio.set-output" })

@@ -26,7 +26,6 @@
             this.websocket = new WebSocket(`ws://127.0.0.1:${port}`);
             this.websocket.addEventListener("open", () => {
                 this.send({ event: registerEvent, uuid: this.uuid });
-                this.send({ event: "getSettings", action: this.action, context: this.uuid });
                 this.onStatus("Connected", "ok");
                 this.onOpen(this.settings);
             });
@@ -50,13 +49,14 @@
         }
 
         setSettings(settings) {
-            this.settings = settings;
-            return this.send({
+            const sent = this.send({
                 event: "setSettings",
                 action: this.action,
                 context: this.uuid,
                 payload: settings,
             });
+            if (sent) this.settings = settings;
+            return sent;
         }
 
         sendToPlugin(payload) {

@@ -21,6 +21,16 @@
             </select>
         </label>
 
+        <label class="field-row" for="roleScope">
+            <span>Change</span>
+            <select id="roleScope" disabled>
+                <option value="all">Standard + communications</option>
+                <option value="standard">Standard only</option>
+                <option value="communications">Communications only</option>
+            </select>
+        </label>
+        <p class="hint">Standard covers everyday playback and recording. Communications covers apps using the Windows default for calls.</p>
+
         <div class="button-row">
             <button id="refreshDevices" type="button" disabled>Refresh devices</button>
         </div>

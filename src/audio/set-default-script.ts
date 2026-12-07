@@ -1,11 +1,4 @@
-/**
- * PowerShell payload for setting the default Windows audio endpoint.
- *
- * The public Windows Core Audio API can enumerate endpoints, but setting the
- * default endpoint uses the long-standing IPolicyConfig COM interface. We set
- * all three roles so the chosen device becomes both the normal default and the
- * communications default.
- */
+import { CORE_AUDIO_CSHARP } from "./core-audio.js";
 
 export const POWERSHELL_SET_DEFAULT_SCRIPT = String.raw`
 param(
@@ -17,60 +10,19 @@ param(
     [string]$Flow,
 
     [string]$TargetName = '',
-    [string]$FallbackId = ''
+    [string]$FallbackId = '',
+    [ValidateSet('all', 'standard', 'communications')]
+    [string]$RoleScope = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 try {
     Add-Type -Language CSharp -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
-
-namespace DefaultAudioSetterPlugin {
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    public class MMDeviceEnumeratorComObject { }
-
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"),
-     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IMMDeviceEnumerator {
-        [PreserveSig]
-        int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
-        [PreserveSig]
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-    }
-
-    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"),
-     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IMMDeviceCollection {
-        [PreserveSig]
-        int GetCount(out uint pcDevices);
-        [PreserveSig]
-        int Item(uint nDevice, out IMMDevice ppDevice);
-    }
-
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F"),
-     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IMMDevice {
-        [PreserveSig]
-        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, out IntPtr ppInterface);
-        [PreserveSig]
-        int OpenPropertyStore(int stgmAccess, out IPropertyStore ppProperties);
-        [PreserveSig]
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-        [PreserveSig]
-        int GetState(out int pdwState);
-    }
-
-    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),
-     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IPropertyStore {
-        int GetCount(out int cProps);
-        int GetAt(int iProp, out PROPERTYKEY pkey);
-        [PreserveSig]
-        int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
-    }
+${CORE_AUDIO_CSHARP}
+namespace DefaultAudioPlugin {
+    using System.Collections.Generic;
+    using System.Text.RegularExpressions;
 
     [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]
     public class PolicyConfigClient { }
@@ -88,60 +40,92 @@ namespace DefaultAudioSetterPlugin {
         int SetShareMode([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, IntPtr mode);
         int GetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, ref PROPERTYKEY key, out PROPVARIANT pv);
         int SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, ref PROPERTYKEY key, ref PROPVARIANT pv);
-        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int role);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int role);
         int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string pszDeviceName, int bVisible);
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    public struct PROPERTYKEY {
-        public Guid fmtid;
-        public int pid;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    public struct PROPVARIANT {
-        [FieldOffset(0)] public short vt;
-        [FieldOffset(8)] public IntPtr pwszVal;
     }
 
     public class Endpoint {
         public string Id;
         public string Name;
         public string MatchedBy;
+        public List<int> DefaultRoles = new List<int>();
     }
 
     public static class Setter {
-        static readonly Guid PKEY_FRIENDLY_FMTID =
-            new Guid("a45c254e-df1c-4efd-8020-67d146a850e0");
-        const int PKEY_FRIENDLY_PID = 14;
-        const int DEVICE_STATE_ACTIVE = 0x00000001;
+        const int DEVICE_STATE_ACTIVE = 1;
+        const int E_NOTFOUND = unchecked((int)0x80070490);
 
-        [DllImport("ole32.dll")]
-        static extern int PropVariantClear(ref PROPVARIANT pvar);
+        public static Endpoint SetDefault(string flowName, string targetName, string savedId, string scope) {
+            int flow = flowName == "capture" ? 1 : 0;
+            IMMDeviceEnumerator enumerator = CoreAudio.OpenEnumerator();
+            IPolicyConfig policy = null;
+            try {
+                Endpoint endpoint = FindById(enumerator, flow, savedId);
+                if (endpoint == null) {
+                    endpoint = ResolveEndpoint(EnumerateActiveEndpoints(enumerator, flow), targetName, savedId);
+                }
+                ApplyRoles(endpoint.Id, scope, role => DefaultId(enumerator, flow, role), (id, role) => {
+                    if (policy == null) policy = (IPolicyConfig)(object)new PolicyConfigClient();
+                    Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(id, role));
+                });
+                return endpoint;
+            } finally {
+                if (policy != null) Marshal.ReleaseComObject(policy);
+                Marshal.ReleaseComObject(enumerator);
+            }
+        }
 
-        public static string SetDefault(string flowName, string targetName, string fallbackId) {
-            int flow = String.Equals(flowName, "capture", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-            List<Endpoint> endpoints = EnumerateActiveEndpoints(flow);
-            Endpoint endpoint = ResolveEndpoint(endpoints, targetName, fallbackId);
-            SetEndpointForAllRoles(endpoint.Id);
-            return endpoint.Name + "\t" + endpoint.Id + "\t" + endpoint.MatchedBy;
+        static Endpoint FindById(IMMDeviceEnumerator enumerator, int flow, string id) {
+            if (String.IsNullOrWhiteSpace(id)) return null;
+            IMMDevice device = null;
+            try {
+                if (enumerator.GetDevice(id, out device) < 0 || device == null) return null;
+                int state, deviceFlow;
+                if (device.GetState(out state) < 0 || state != DEVICE_STATE_ACTIVE ||
+                    ((IMMEndpoint)device).GetDataFlow(out deviceFlow) < 0 || deviceFlow != flow) return null;
+                return new Endpoint { Id = id, Name = CoreAudio.FriendlyName(device), MatchedBy = "endpoint-id" };
+            } finally {
+                if (device != null) Marshal.ReleaseComObject(device);
+            }
         }
 
         public static Endpoint[] ListDevices(string flowName) {
-            int flow = String.Equals(flowName, "capture", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-            return EnumerateActiveEndpoints(flow).ToArray();
+            int flow = flowName == "capture" ? 1 : 0;
+            IMMDeviceEnumerator enumerator = CoreAudio.OpenEnumerator();
+            try {
+                List<Endpoint> endpoints = EnumerateActiveEndpoints(enumerator, flow);
+                for (int role = 0; role < 3; role++) {
+                    string id;
+                    try { id = DefaultId(enumerator, flow, role); }
+                    catch (COMException) { continue; }
+                    foreach (Endpoint endpoint in endpoints) {
+                        if (SameId(id, endpoint.Id)) endpoint.DefaultRoles.Add(role);
+                    }
+                }
+                return endpoints.ToArray();
+            } finally {
+                Marshal.ReleaseComObject(enumerator);
+            }
         }
 
-        static List<Endpoint> EnumerateActiveEndpoints(int flow) {
-            object enumObj = null;
+        static string DefaultId(IMMDeviceEnumerator enumerator, int flow, int role) {
+            IMMDevice device = null;
+            try {
+                int hr = enumerator.GetDefaultAudioEndpoint(flow, role, out device);
+                if (hr == E_NOTFOUND) return null;
+                Marshal.ThrowExceptionForHR(hr);
+                string id;
+                Marshal.ThrowExceptionForHR(device.GetId(out id));
+                return id;
+            } finally {
+                if (device != null) Marshal.ReleaseComObject(device);
+            }
+        }
+
+        static List<Endpoint> EnumerateActiveEndpoints(IMMDeviceEnumerator enumerator, int flow) {
             IMMDeviceCollection collection = null;
             List<Endpoint> endpoints = new List<Endpoint>();
-
             try {
-                enumObj = Activator.CreateInstance(
-                    Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")));
-                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumObj;
-
                 int hr = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out collection);
                 if (hr != 0) throw new Exception("EnumAudioEndpoints hr=0x" + hr.ToString("X8"));
 
@@ -159,66 +143,32 @@ namespace DefaultAudioSetterPlugin {
                         hr = device.GetId(out id);
                         if (hr != 0 || String.IsNullOrWhiteSpace(id)) continue;
 
-                        string name = GetFriendlyName(device);
-                        if (!String.IsNullOrWhiteSpace(name)) {
-                            endpoints.Add(new Endpoint { Id = id, Name = name, MatchedBy = "" });
-                        }
+                        endpoints.Add(new Endpoint { Id = id, Name = CoreAudio.FriendlyName(device) });
+                    } catch (COMException) {
+                        // Devices can unplug while the collection is being read.
+                    } catch (InvalidOperationException) {
+                        // Skip endpoints without a usable friendly name.
                     } finally {
                         if (device != null) Marshal.ReleaseComObject(device);
                     }
                 }
             } finally {
                 if (collection != null) Marshal.ReleaseComObject(collection);
-                if (enumObj != null) Marshal.ReleaseComObject(enumObj);
-            }
-
-            if (endpoints.Count == 0) {
-                throw new Exception("No active " + (flow == 1 ? "input" : "output") + " endpoints found");
             }
             return endpoints;
-        }
-
-        static string GetFriendlyName(IMMDevice device) {
-            IPropertyStore store = null;
-            PROPVARIANT pv = new PROPVARIANT();
-            try {
-                int hr = device.OpenPropertyStore(0, out store);
-                if (hr != 0) throw new Exception("OpenPropertyStore hr=0x" + hr.ToString("X8"));
-
-                PROPERTYKEY key;
-                key.fmtid = PKEY_FRIENDLY_FMTID;
-                key.pid = PKEY_FRIENDLY_PID;
-
-                hr = store.GetValue(ref key, out pv);
-                if (hr != 0) throw new Exception("GetValue hr=0x" + hr.ToString("X8"));
-                if (pv.pwszVal == IntPtr.Zero) return "";
-
-                return Marshal.PtrToStringUni(pv.pwszVal);
-            } finally {
-                try { PropVariantClear(ref pv); } catch { }
-                if (store != null) Marshal.ReleaseComObject(store);
-            }
         }
 
         static Endpoint ResolveEndpoint(List<Endpoint> endpoints, string targetName, string fallbackId) {
             targetName = (targetName ?? "").Trim();
             fallbackId = (fallbackId ?? "").Trim();
 
-            Endpoint fallback = null;
-            if (!String.IsNullOrWhiteSpace(fallbackId)) {
-                foreach (Endpoint endpoint in endpoints) {
-                    if (String.Equals(endpoint.Id, fallbackId, StringComparison.OrdinalIgnoreCase)) {
-                        fallback = endpoint;
-                        break;
-                    }
+            if (endpoints.Count == 0) throw new Exception("No active devices found");
+            // Recheck the ID in case the endpoint reappeared during enumeration.
+            foreach (Endpoint endpoint in endpoints) {
+                if (SameId(endpoint.Id, fallbackId)) {
+                    endpoint.MatchedBy = "endpoint-id";
+                    return endpoint;
                 }
-            }
-
-            // Endpoint ID is authoritative while it is still active. Friendly
-            // name is recovery metadata for replug/driver-update ID changes.
-            if (fallback != null) {
-                fallback.MatchedBy = "endpoint-id";
-                return fallback;
             }
 
             Endpoint best = null;
@@ -290,21 +240,35 @@ namespace DefaultAudioSetterPlugin {
             return String.Join(", ", names.ToArray());
         }
 
-        static void SetEndpointForAllRoles(string endpointId) {
-            object policyObj = null;
-            try {
-                policyObj = Activator.CreateInstance(
-                    Type.GetTypeFromCLSID(new Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")));
-                IPolicyConfig policy = (IPolicyConfig)policyObj;
+        static bool SameId(string a, string b) {
+            return String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
 
-                for (int role = 0; role <= 2; role++) {
-                    int hr = policy.SetDefaultEndpoint(endpointId, role);
-                    if (hr != 0) {
-                        throw new Exception("SetDefaultEndpoint role=" + role + " hr=0x" + hr.ToString("X8"));
-                    }
+        internal static void ApplyRoles(string id, string scope, Func<int, string> get, Action<string, int> set) {
+            int[] roles = scope == "communications" ? new int[] { 2 } :
+                          scope == "standard" ? new int[] { 0, 1 } : new int[] { 0, 1, 2 };
+            string[] previous = new string[3];
+            foreach (int role in roles) previous[role] = get(role);
+            List<int> changed = new List<int>();
+            try {
+                foreach (int role in roles) {
+                    if (SameId(previous[role], id)) continue;
+                    set(id, role);
+                    changed.Add(role);
                 }
-            } finally {
-                if (policyObj != null) Marshal.ReleaseComObject(policyObj);
+            } catch (Exception failure) {
+                List<int> unrestored = new List<int>();
+                changed.Reverse();
+                foreach (int role in changed) {
+                    try {
+                        if (!SameId(get(role), id)) continue;
+                        if (previous[role] == null) unrestored.Add(role);
+                        else set(previous[role], role);
+                    } catch { unrestored.Add(role); }
+                }
+                if (unrestored.Count > 0) throw new Exception(failure.Message +
+                    " (could not restore roles " + String.Join(", ", unrestored) + ")", failure);
+                throw;
             }
         }
     }
@@ -313,15 +277,13 @@ namespace DefaultAudioSetterPlugin {
 
     $TAB = [char]9
     if ($Mode -eq 'List') {
-        $devices = [DefaultAudioSetterPlugin.Setter]::ListDevices($Flow) |
-            ForEach-Object { [pscustomobject]@{ id = $_.Id; name = $_.Name } }
-        $json = ConvertTo-Json -Compress -Depth 3 -InputObject @($devices)
-        if ([string]::IsNullOrWhiteSpace($json)) { $json = '[]' }
-        Write-Output ("OK" + $TAB + $json)
+        $payload = @([DefaultAudioPlugin.Setter]::ListDevices($Flow) |
+            ForEach-Object { [pscustomobject]@{ id = $_.Id; name = $_.Name; defaultRoles = $_.DefaultRoles.ToArray() } })
     } else {
-        $result = [DefaultAudioSetterPlugin.Setter]::SetDefault($Flow, $TargetName, $FallbackId)
-        Write-Output ("OK" + $TAB + $result)
+        $result = [DefaultAudioPlugin.Setter]::SetDefault($Flow, $TargetName, $FallbackId, $RoleScope)
+        $payload = @{ deviceId = $result.Id; name = $result.Name; matchedBy = $result.MatchedBy }
     }
+    Write-Output ("OK" + $TAB + (ConvertTo-Json -Compress -Depth 3 -InputObject $payload))
 } catch {
     Write-Output ("ERR" + [char]9 + $_.Exception.Message)
 }
