@@ -12,6 +12,12 @@ export interface DeviceSelection extends JsonObject {
     name: string;
 }
 
+export interface PairSwitchOptions {
+    otherOutput?: DeviceSelection;
+    otherInput?: DeviceSelection;
+    timeoutMs?: number;
+}
+
 export interface SetDefaultDeviceRequest {
     flow: AudioEndpointFlow;
     roleScope?: RoleScope;
@@ -60,20 +66,34 @@ export class AudioDefaultDeviceSetter {
         return result;
     }
 
-    async setPair(output: DeviceSelection, input: DeviceSelection, scope: RoleScope, timeoutMs = DEFAULT_TIMEOUT_MS):
-        Promise<[SetDefaultDeviceResult, SetDefaultDeviceResult]> {
+    /** Returns the primary output and input, followed by configured opposite-role devices in the same order. */
+    async setPair(
+        output: DeviceSelection, input: DeviceSelection, scope: RoleScope, options: PairSwitchOptions | number = {},
+    ): Promise<[SetDefaultDeviceResult, SetDefaultDeviceResult, ...SetDefaultDeviceResult[]]> {
         if (!(output.id || output.name) || !(input.id || input.name)) {
             throw new SetDefaultDeviceError("Choose an output and an input first");
         }
-        const result = await this.run([
+        const { otherOutput, otherInput, timeoutMs = DEFAULT_TIMEOUT_MS } =
+            typeof options === "number" ? { timeoutMs: options } : options;
+        const args = [
             "-Mode", "Set", "-Flow", "both", "-RoleScope", scope,
             "-TargetName", output.name, "-FallbackId", output.id,
             "-InputName", input.name, "-InputId", input.id,
-        ], timeoutMs);
-        if (!isRecord(result) || !isSwitchResult(result.output) || !isSwitchResult(result.input)) {
+        ];
+        let expectedResults = 2;
+        if (scope !== "all") {
+            for (const [prefix, device] of [["OtherOutput", otherOutput], ["OtherInput", otherInput]] as const) {
+                if (!device?.id.trim() && !device?.name.trim()) continue;
+                args.push(`-${prefix}Name`, device.name, `-${prefix}Id`, device.id);
+                expectedResults++;
+            }
+        }
+        const result = await this.run(args, timeoutMs);
+        if (!Array.isArray(result) || result.length !== expectedResults || !result.every(isSwitchResult)) {
             throw new SetDefaultDeviceError("Invalid input/output switch result from PowerShell");
         }
-        return [result.output, result.input];
+        const [primaryOutput, primaryInput, ...other] = result;
+        return [primaryOutput, primaryInput, ...other];
     }
 
     private async run(args: string[], timeoutMs: number): Promise<unknown> {

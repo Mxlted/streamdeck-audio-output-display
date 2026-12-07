@@ -3,12 +3,22 @@
 
     const select = document.getElementById("deviceSelect");
     const inputSelect = document.getElementById("inputSelect");
+    const otherOutputSelect = document.getElementById("otherOutputSelect");
+    const otherInputSelect = document.getElementById("otherInputSelect");
+    const pickers = [select, inputSelect, otherOutputSelect, otherInputSelect];
+    const primaryRoleLabel = document.getElementById("primaryRoleLabel");
+    const otherRoleGroup = document.getElementById("otherRoleGroup");
+    const otherRoleLabel = document.getElementById("otherRoleLabel");
     const roleScope = document.getElementById("roleScope");
     const refreshButton = document.getElementById("refreshDevices");
     const status = document.getElementById("status");
     let settings = {};
     let devices;
     let paired = false;
+    const roleSlots = {
+        standard: { label: "Standard", output: "standardOutput", input: "standardInput" },
+        communications: { label: "Communications", output: "communicationsOutput", input: "communicationsInput" },
+    };
 
     const connection = new window.StreamDeckPIConnection({
         onOpen: (initialSettings) => {
@@ -34,10 +44,44 @@
 
     refreshButton.addEventListener("click", () => requestDevices(true));
     roleScope.addEventListener("change", () => {
-        save({ ...settings, roleScope: roleScope.value });
+        const scope = roleScope.value;
+        const updated = { ...settings, roleScope: scope };
+        if (paired && scope !== "all") {
+            // When a saved optional role becomes primary, keep its devices assigned to that role.
+            const primary = roleSlots[scope];
+            const other = oppositeRole(scope);
+            for (const direction of ["output", "input"]) {
+                const incoming = settings[primary[direction]];
+                if (!incoming?.id && !incoming?.name) continue;
+                updated[direction] = incoming;
+                delete updated[primary[direction]];
+                const previous = settings[direction];
+                if (previous?.id || previous?.name) updated[other[direction]] = previous;
+                else delete updated[other[direction]];
+            }
+        }
+        save(updated);
     });
     select.addEventListener("change", () => selectDevice(select, "output"));
     inputSelect.addEventListener("change", () => selectDevice(inputSelect, "input"));
+    otherOutputSelect.addEventListener("change", () => selectOtherDevice(otherOutputSelect, "output"));
+    otherInputSelect.addEventListener("change", () => selectOtherDevice(otherInputSelect, "input"));
+
+    function oppositeRole(scope) {
+        return scope === "standard" ? roleSlots.communications : roleSlots.standard;
+    }
+
+    function selectOtherDevice(picker, direction) {
+        if (!paired || roleScope.value === "all") return;
+        const slot = oppositeRole(roleScope.value)[direction];
+        if (picker.value) {
+            selectDevice(picker, slot);
+        } else {
+            const updated = { ...settings };
+            delete updated[slot];
+            save(updated);
+        }
+    }
 
     function selectDevice(picker, slot) {
         const option = picker.selectedOptions[0];
@@ -59,7 +103,7 @@
 
     function save(updated) {
         if (connection.setSettings(updated)) {
-            settings = updated;
+            applySettings(updated);
             setStatus("Selection saved", "ok");
         } else {
             applySettings(settings);
@@ -70,13 +114,20 @@
     function applySettings(next) {
         settings = next;
         roleScope.value = ["standard", "communications"].includes(settings.roleScope) ? settings.roleScope : "all";
+        const split = paired && roleScope.value !== "all";
+        primaryRoleLabel.hidden = !split;
+        otherRoleGroup.hidden = !split;
+        otherRoleGroup.disabled = !split;
+        if (split) {
+            primaryRoleLabel.textContent = roleSlots[roleScope.value].label;
+            otherRoleLabel.textContent = oppositeRole(roleScope.value).label + " (optional)";
+        }
         if (devices) renderDevices();
     }
 
     function requestDevices(force = false) {
         devices = undefined;
-        select.disabled = true;
-        inputSelect.disabled = true;
+        for (const picker of pickers) picker.disabled = true;
         refreshButton.disabled = true;
         setStatus("Loading devices…", "");
         if (!connection.sendToPlugin({ type: "list-devices", force })) {
@@ -97,7 +148,7 @@
             renderDevices();
         } else if (payload?.type === "device-list-error") {
             devices = undefined;
-            for (const picker of [select, inputSelect]) {
+            for (const picker of pickers) {
                 picker.disabled = true;
                 picker.replaceChildren(new Option("Unable to load devices", ""));
             }
@@ -113,6 +164,11 @@
             const inputs = devices.filter((device) => device.flow === "capture");
             renderPicker(select, outputs, settings.output);
             renderPicker(inputSelect, inputs, settings.input);
+            if (roleScope.value !== "all") {
+                const other = oppositeRole(roleScope.value);
+                renderPicker(otherOutputSelect, outputs, settings[other.output], true);
+                renderPicker(otherInputSelect, inputs, settings[other.input], true);
+            }
             setStatus(`${countLabel(outputs.length, "output")} · ${countLabel(inputs.length, "input")}`, "ok");
         } else {
             renderPicker(select, devices, {
@@ -127,7 +183,7 @@
         return `${count} ${noun}${count === 1 ? "" : "s"}`;
     }
 
-    function renderPicker(select, devices, saved) {
+    function renderPicker(select, devices, saved, optional = false) {
         select.replaceChildren();
         const selectedId = saved?.id || "";
         const selectedName = saved?.name || "";
@@ -138,7 +194,10 @@
         }
 
         const nameIndexes = new Map();
-        select.append(new Option(devices.length ? "Choose a device" : "No active devices", ""));
+        const prompt = devices.length ? "Choose a device" : "No active devices";
+        const placeholder = new Option(optional ? "Leave unchanged" : prompt, "");
+        placeholder.disabled = !optional;
+        select.append(placeholder);
         const name = selectedName.toLowerCase();
         const selected = devices.find((d) => d.id.toLowerCase() === selectedId.toLowerCase()) ||
             (nameCounts.get(name) === 1 && devices.find((d) => d.name.toLowerCase() === name));
@@ -161,7 +220,8 @@
             missing.disabled = true;
             select.append(missing);
         }
-        select.disabled = devices.length === 0;
+        if (!selected && !selectedName && !selectedId) placeholder.selected = true;
+        select.disabled = devices.length === 0 && !(optional && (selectedId || selectedName));
     }
 
     function describeDefaults(roles) {

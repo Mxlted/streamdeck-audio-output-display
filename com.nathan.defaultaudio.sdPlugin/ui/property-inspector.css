@@ -31,6 +31,20 @@ main {
     gap: 8px;
 }
 
+.device-group {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+    margin: 0;
+    border: 0;
+    padding: 0;
+}
+
+.device-group legend {
+    padding: 0 0 6px;
+    font-weight: 600;
+}
+
 input[type="text"],
 select,
 button {

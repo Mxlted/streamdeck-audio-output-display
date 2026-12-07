@@ -13,8 +13,8 @@ The displayed name stays in sync without polling: a long-running PowerShell + C#
 ### Features
 
 - Shows the current default Windows audio output device on the key.
-- **Set Default Audio Devices** pairs an output with an input, such as headphones and a USB microphone. Both endpoints must be available to switch. If Windows fails partway through, the plugin attempts to restore the roles it changed.
-- Each input or output switch key can change the standard default, the communications default, or both. Existing keys use both.
+- **Set Default Audio Devices** can set speakers and a desk microphone for everyday audio and a separate headset for calls with one press. The plugin checks that every selected device is available before switching. If Windows fails partway through, it attempts to restore the roles it changed.
+- Each input or output switch key can change the standard default, the communications default, or both. New keys default to both.
 - The device picker lists active devices and marks their current Windows roles. A saved device stays identifiable when unplugged.
 - Setter actions save both endpoint ID and friendly name. The active endpoint ID is authoritative; exact friendly-name matching recovers from ID changes after a replug or driver update.
 - Display keys refresh when Windows changes the default output, renames an endpoint, or reports a connection or device state change.
@@ -75,15 +75,17 @@ This is the recommended path for everyday users.
 
 For **Set Default Output** or **Set Default Input**, choose a **Device** and use **Change** to choose which defaults the key sets.
 
-For **Set Default Audio Devices**, choose one **Output** and one **Input**. The **Change** setting applies to both. For example, a headset key can select the headset earpieces and microphone together for calls.
+For **Set Default Audio Devices**, choose **Change**, then pick the main **Output** and **Input**.
 
-| Change | Windows roles |
-| --- | --- |
-| Standard + communications (default) | System audio, media and calls |
-| Standard only | System audio and media |
-| Communications only | Calls in apps that use the Windows communications default |
+| Change | Main output and input | Optional dropdowns |
+| --- | --- | --- |
+| Standard + communications (default) | The same pair handles everyday audio and calls | None |
+| Standard only | System audio and media | Communications output and input |
+| Communications only | Calls in apps that use the Windows communications default | Standard output and input |
 
-For example, set a speaker key to **Standard only** to play music through speakers while your calls continue through a headset. **Refresh devices** rescans Windows after you plug in a device. If a switch fails, the key shows an alert and keeps its configured label.
+Each optional dropdown starts at **Leave unchanged**. For example, choose **Standard only** and select your speakers and desk mic. Under **Communications (optional)**, select your headset as the output and leave the input unchanged to keep your current call microphone. Changing a dropdown saves the key. Pressing the key applies the selections to Windows.
+
+**Refresh devices** rescans Windows after you plug in a device. If a switch fails, the key shows an alert and keeps its configured label.
 
 ## Build from source
 

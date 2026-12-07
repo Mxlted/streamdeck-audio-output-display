@@ -14,20 +14,6 @@
 </head>
 <body>
     <main>
-        <label class="field-row" for="deviceSelect">
-            <span id="deviceLabel">Device</span>
-            <select id="deviceSelect" disabled>
-                <option value="">Loading devices…</option>
-            </select>
-        </label>
-
-        <label id="inputRow" class="field-row" for="inputSelect" hidden>
-            <span>Input</span>
-            <select id="inputSelect" disabled>
-                <option value="">Loading devices…</option>
-            </select>
-        </label>
-
         <label class="field-row" for="roleScope">
             <span>Change</span>
             <select id="roleScope" disabled>
@@ -36,6 +22,38 @@
                 <option value="communications">Communications only</option>
             </select>
         </label>
+
+        <fieldset class="device-group">
+            <legend id="primaryRoleLabel" hidden></legend>
+            <label class="field-row" for="deviceSelect">
+                <span id="deviceLabel">Device</span>
+                <select id="deviceSelect" disabled>
+                    <option value="">Loading devices…</option>
+                </select>
+            </label>
+            <label id="inputRow" class="field-row" for="inputSelect" hidden>
+                <span>Input</span>
+                <select id="inputSelect" disabled>
+                    <option value="">Loading devices…</option>
+                </select>
+            </label>
+        </fieldset>
+
+        <fieldset id="otherRoleGroup" class="device-group" hidden>
+            <legend id="otherRoleLabel"></legend>
+            <label class="field-row" for="otherOutputSelect">
+                <span>Output</span>
+                <select id="otherOutputSelect" disabled>
+                    <option value="">Leave unchanged</option>
+                </select>
+            </label>
+            <label class="field-row" for="otherInputSelect">
+                <span>Input</span>
+                <select id="otherInputSelect" disabled>
+                    <option value="">Leave unchanged</option>
+                </select>
+            </label>
+        </fieldset>
         <p class="hint">Standard covers everyday playback and recording. Communications covers apps using the Windows default for calls.</p>
 
         <div class="button-row">

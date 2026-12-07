@@ -9,7 +9,7 @@ import type { JsonObject } from "@elgato/utils";
 import { AudioDeviceAction, type AudioDeviceSettings } from "../src/actions/audio-device.js";
 import { SetDefaultDevicesAction, SetDefaultInputDeviceAction, SetDefaultOutputDeviceAction, type SetDefaultDeviceSettings } from "../src/actions/set-default-device.js";
 import type { DetectionResult } from "../src/audio/detector.js";
-import type { AudioDefaultDeviceSetter, SetDefaultDeviceRequest, SetDefaultDeviceResult } from "../src/audio/default-device-setter.js";
+import type { AudioDefaultDeviceSetter, DeviceSelection, PairSwitchOptions, RoleScope, SetDefaultDeviceRequest, SetDefaultDeviceResult } from "../src/audio/default-device-setter.js";
 import { getLogger, initLogger, LogLevel } from "../src/utils/logger.js";
 
 initLogger({ logDir: ".test-dist/logs", minLevel: LogLevel.ERROR });
@@ -21,6 +21,10 @@ function fakeSetter(overrides: Partial<Pick<AudioDefaultDeviceSetter, "setDefaul
         setPair: () => assert.fail("unexpected paired switch"),
         ...overrides,
     };
+}
+
+function switchResult(device: DeviceSelection, id = device.id): SetDefaultDeviceResult {
+    return { name: device.name, deviceId: id, matchedBy: id === device.id ? "endpoint-id" : "exact-name" };
 }
 
 function deckKey<T extends JsonObject>(id: string, settings: T) {
@@ -237,6 +241,65 @@ test("a paired press uses one scope for both devices and recovers only selection
         output: { id: "new-out", name: output.name }, input: newInput, roleScope: "standard", extra: "keep",
     }]);
     assert.deepEqual(key.feedback, ["ok"]);
+});
+
+test("paired keys use only the visible optional devices and recover IDs into the matching role", async () => {
+    const output = { id: "speakers", name: "Desk" };
+    const input = { id: "mic", name: "Desk mic" };
+    const headset = { id: "headphones", name: "Headset" };
+    const boom = { id: "boom", name: "Headset mic" };
+    const cases: [RoleScope, SetDefaultDeviceSettings, PairSwitchOptions][] = [
+        ["standard", { communicationsOutput: headset, communicationsInput: boom }, { otherOutput: headset, otherInput: boom }],
+        ["communications", { standardInput: boom }, { otherInput: boom }],
+        ["communications", { standardOutput: headset, communicationsInput: boom }, { otherOutput: headset }],
+        ["all", { standardInput: boom, communicationsOutput: headset }, {}],
+        ["standard", {}, {}],
+    ];
+    for (const [scope, optional, expected] of cases) {
+        const key = deckKey<SetDefaultDeviceSettings>("pair", { output, input, roleScope: scope, ...optional });
+        const action = new SetDefaultDevicesAction(fakeSetter({
+            setPair: async (out, mic, role, options) => {
+                assert.deepEqual([out, mic, role, options], [output, input, scope, expected]);
+                const other = [expected.otherOutput, expected.otherInput].flatMap((d) => d ? [switchResult(d, d.id + "-new")] : []);
+                return [switchResult(out), switchResult(mic), ...other];
+            },
+        }));
+        await action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+        assert.deepEqual(key.feedback, ["ok"]);
+        const updated = { ...optional };
+        if (expected.otherOutput) updated[scope === "standard" ? "communicationsOutput" : "standardOutput"] = { ...headset, id: "headphones-new" };
+        if (expected.otherInput) updated[scope === "standard" ? "communicationsInput" : "standardInput"] = { ...boom, id: "boom-new" };
+        assert.deepEqual(key.state.settings, { output, input, roleScope: scope, ...updated });
+    }
+});
+
+test("a changed optional device queues another press and a late ID recovery keeps the new choice", async () => {
+    const output = { id: "out", name: "Out" };
+    const input = { id: "in", name: "In" };
+    const oldMic = { id: "old", name: "First mic" };
+    const newMic = { id: "new", name: "Second mic" };
+    const key = deckKey<SetDefaultDeviceSettings>("split", { output, input, roleScope: "standard", communicationsInput: oldMic });
+    const gate = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const action = new SetDefaultDevicesAction(fakeSetter({
+        setPair: async (out, mic, _scope, options) => {
+            assert.ok(typeof options === "object" && options.otherInput);
+            const other = options.otherInput;
+            calls.push(other.id);
+            if (other.id === "old") await gate.promise;
+            return [switchResult(out), switchResult(mic), switchResult(other, other.id === "old" ? "recovered" : other.id)];
+        },
+    }));
+    const first = action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    key.state.settings = { ...key.state.settings, communicationsInput: newMic };
+    const second = action.onKeyDown(key.event() as KeyDownEvent<SetDefaultDeviceSettings>);
+    await tick();
+    assert.deepEqual(calls, ["old"]);
+    gate.resolve();
+    await Promise.all([first, second]);
+    assert.deepEqual(calls, ["old", "new"]);
+    assert.deepEqual(key.feedback, ["ok", "ok"]);
+    assert.deepEqual(key.saved, []);
 });
 
 test("a paired switch waits for earlier input and output writes and finishes before a later single switch", async () => {

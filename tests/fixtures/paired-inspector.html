@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<iframe title="Property inspector"></iframe>
+<pre id="result">Running</pre>
+<script type="module">
+    const frame = document.querySelector("iframe");
+    const inspector = new URL(location.href).searchParams.get("inspector");
+    const output = { id: "speakers", name: "Desk speakers" };
+    const input = { id: "desk-mic", name: "Desk mic" };
+    const headphones = { id: "headphones", name: "Headphones" };
+    const boom = { id: "boom", name: "Boom mic" };
+    const devices = [
+        ...[output, headphones].map((d) => ({ ...d, flow: "render" })),
+        ...[input, boom].map((d) => ({ ...d, flow: "capture" })),
+    ];
+
+    function equal(actual, expected, label) {
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+            throw new Error(label + " expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
+        }
+    }
+
+    async function openInspector(settings, action = "set-devices") {
+        const loaded = new Promise((resolve) => { frame.onload = resolve; });
+        frame.src = inspector;
+        await loaded;
+        const view = frame.contentWindow;
+        let socket;
+        view.WebSocket = class extends view.EventTarget {
+            static OPEN = 1;
+            readyState = 1;
+            constructor() { super(); socket = this; }
+            send(data) {
+                const message = JSON.parse(data);
+                if (message.event === "setSettings") settings = message.payload;
+            }
+        };
+        view.connectElgatoStreamDeckSocket("1234", "key", "registerPropertyInspector", "{}", JSON.stringify({
+            action: "com.nathan.defaultaudio." + action, payload: { settings },
+        }));
+        socket.dispatchEvent(new view.Event("open"));
+        const field = (id) => view.document.getElementById(id);
+        return {
+            field,
+            get settings() { return settings; },
+            list(items) {
+                socket.dispatchEvent(new view.MessageEvent("message", { data: JSON.stringify({
+                    event: "sendToPropertyInspector", payload: { type: "device-list", devices: items },
+                }) }));
+            },
+            choose(id, value) {
+                const picker = field(id);
+                equal(picker.matches(":disabled"), false, id + " enabled");
+                picker.value = value;
+                equal(picker.value, value, id + " option");
+                picker.dispatchEvent(new view.Event("change"));
+            },
+            values() {
+                return ["deviceSelect", "inputSelect", "otherOutputSelect", "otherInputSelect"].map((id) => field(id).value);
+            },
+        };
+    }
+
+    try {
+        let pi = await openInspector({ output, input, custom: "keep" });
+        equal(pi.field("otherRoleGroup").hidden, true, "shared pair");
+        pi.choose("roleScope", "standard");
+        equal(pi.field("otherRoleGroup").hidden, false, "immediate reveal before device discovery");
+        equal(pi.field("otherRoleLabel").textContent, "Communications (optional)", "standard mode");
+        pi.list(devices);
+        equal(pi.values(), ["speakers", "desk-mic", "", ""], "legacy pair");
+        equal(Array.from(pi.field("otherOutputSelect").options, (o) => o.value), ["", "speakers", "headphones"], "output choices");
+        equal(Array.from(pi.field("otherInputSelect").options, (o) => o.value), ["", "desk-mic", "boom"], "input choices");
+        pi.choose("otherOutputSelect", "headphones");
+        pi.choose("otherInputSelect", "boom");
+        equal(pi.settings.communicationsOutput, headphones, "save call output");
+        equal(pi.settings.communicationsInput, boom, "save call input");
+        pi.choose("roleScope", "communications");
+        equal(pi.field("otherRoleLabel").textContent, "Standard (optional)", "communications mode");
+        equal(pi.values(), ["headphones", "boom", "speakers", "desk-mic"], "preserve role assignments");
+        pi.choose("otherInputSelect", "");
+        pi = await openInspector(pi.settings);
+        pi.list(devices);
+        equal(pi.values(), ["headphones", "boom", "speakers", ""], "reopen after clearing one optional device");
+        pi.choose("roleScope", "all");
+        equal(pi.field("otherRoleGroup").hidden, true, "hide optional controls");
+        pi.choose("roleScope", "standard");
+        equal(pi.values(), ["speakers", "boom", "headphones", ""], "return from shared mode");
+        pi.list([]);
+        equal(pi.field("otherOutputSelect").selectedOptions[0].textContent, "Headphones (disconnected)", "unplugged selection");
+        pi.choose("otherOutputSelect", "");
+        equal(pi.settings.communicationsOutput, undefined, "clear a disconnected device");
+        equal(pi.settings.custom, "keep", "preserve unrelated settings");
+        for (const action of ["set-output", "set-input"]) {
+            pi = await openInspector({ roleScope: "communications", selectedDeviceId: "usb" }, action);
+            equal(pi.field("otherRoleGroup").hidden, true, action);
+            equal(pi.field("inputRow").hidden, true, action + " single picker");
+        }
+        document.getElementById("result").textContent = "Passed";
+    } catch (error) {
+        document.getElementById("result").textContent = String(error);
+    }
+</script>

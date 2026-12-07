@@ -18,6 +18,7 @@ import {
     type AudioEndpointDevice,
     type AudioDeviceGroup,
     type DeviceSelection,
+    type PairSwitchOptions,
     type SetDefaultDeviceResult,
     type RoleScope,
 } from "../audio/default-device-setter.js";
@@ -32,7 +33,12 @@ export interface SetDefaultDeviceSettings extends JsonObject {
     /** Independent selections on the paired input/output action. */
     output?: DeviceSelection;
     input?: DeviceSelection;
-    /** Which Windows default roles this key changes. Older keys switch all three. */
+    /** Optional devices for the role complementary to the primary pair. */
+    standardOutput?: DeviceSelection;
+    standardInput?: DeviceSelection;
+    communicationsOutput?: DeviceSelection;
+    communicationsInput?: DeviceSelection;
+    /** Roles for the primary selection. An unspecified scope uses all three Windows roles. */
     roleScope?: RoleScope;
     /** Older settings retained for migration from the previous text-field PI. */
     targetName?: string;
@@ -117,7 +123,7 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
     ): Promise<void> {
         const log = getLogger();
         const settings = ev.payload.settings;
-        const slots = this.slots;
+        const slots: SelectionSlot[] = this.flow === "both" ? ["output", "input"] : ["device"];
         const selections = slots.map((slot) => readSelection(settings, slot));
         const scope = settings.roleScope ?? "all";
         if (selections.some((device) => !device.id && !device.name)) {
@@ -127,10 +133,19 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
             return;
         }
 
+        const other: PairSwitchOptions = {};
+        if (this.flow === "both" && (scope === "standard" || scope === "communications")) {
+            for (const [slot, option] of optionalSlots[scope]) {
+                const device = readSelection(settings, slot);
+                if (!device.id && !device.name) continue;
+                other[option] = device;
+                slots.push(slot);
+            }
+        }
         const flows: AudioEndpointFlow[] = this.flow === "both" ? ["render", "capture"] : [this.flow];
-        const signature = JSON.stringify([ev.action.id, scope, selections]);
+        const signature = JSON.stringify([ev.action.id, scope, selections, other]);
         const operation = queueSwitch(flows, signature, async () => {
-            if (this.flow === "both") return this.setter.setPair(selections[0], selections[1], scope);
+            if (this.flow === "both") return this.setter.setPair(selections[0], selections[1], scope, other);
             const device = selections[0];
             return [await this.setter.setDefault({
                 flow: this.flow, targetName: device.name, fallbackDeviceId: device.id, roleScope: scope,
@@ -152,25 +167,22 @@ abstract class SetDefaultDeviceActionBase extends SingletonAction<SetDefaultDevi
         if (this.onSwitch) this.onSwitch(this.flow);
         else this.refreshDeviceList(this.flow);
         if (slots.some((slot, i) => needsRecovery(settings, slot, results[i]))) {
-            await this.saveRecoveredDevices(ev.action, settings, results).catch((err) => {
+            await this.saveRecoveredDevices(ev.action, settings, slots, results).catch((err) => {
                 log.warn(this.logScope, "device switched but settings persistence failed", err);
             });
         }
     }
 
-    private get slots(): readonly SelectionSlot[] {
-        return this.flow === "both" ? ["output", "input"] : ["device"];
-    }
-
     private async saveRecoveredDevices(
         key: KeyAction<SetDefaultDeviceSettings>,
         original: SetDefaultDeviceSettings,
+        slots: readonly SelectionSlot[],
         results: SetDefaultDeviceResult[],
     ): Promise<void> {
         const latest = await key.getSettings();
         const updated = { ...latest };
         let changed = false;
-        for (const [i, slot] of this.slots.entries()) {
+        for (const [i, slot] of slots.entries()) {
             const before = readSelection(original, slot);
             const now = readSelection(latest, slot);
             const result = results[i];
@@ -311,7 +323,13 @@ export class SetDefaultDevicesAction extends SetDefaultDeviceActionBase {
     protected readonly logScope = "SetDefaultDevices";
 }
 
-type SelectionSlot = "device" | "output" | "input";
+const optionalSlots = {
+    standard: [["communicationsOutput", "otherOutput"], ["communicationsInput", "otherInput"]],
+    communications: [["standardOutput", "otherOutput"], ["standardInput", "otherInput"]],
+} as const;
+
+type SelectionSlot = "device" | "output" | "input"
+    | "standardOutput" | "standardInput" | "communicationsOutput" | "communicationsInput";
 
 function readSelection(settings: SetDefaultDeviceSettings, slot: SelectionSlot): DeviceSelection {
     if (slot === "device") return {

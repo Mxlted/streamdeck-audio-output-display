@@ -92,9 +92,13 @@ namespace DefaultAudioPlugin {
             return String.Join(",", defaults) + "/" + String.Join(",", calls);
         }
 
-        public static string Pair(string scope, string failure) {
+        public static string Pair(string scope, string failure, bool otherOutput, bool otherInput) {
             string[][] defaults = { new string[] { "a", "b", "c" }, new string[] { "d", "e", "f" } };
             Endpoint[] targets = { new Endpoint { Id = "speakers" }, new Endpoint { Id = "mic" } };
+            Endpoint[] other = {
+                otherOutput ? new Endpoint { Id = "headphones" } : null,
+                otherInput ? new Endpoint { Id = "boom" } : null
+            };
             var calls = new System.Collections.Generic.List<string>();
             try {
                 Setter.ApplyRoles(targets, scope, (flow, role) => {
@@ -105,9 +109,10 @@ namespace DefaultAudioPlugin {
                         defaults[0][2] = "external";
                         throw new Exception("unavailable");
                     }
+                    if (failure == "last" && flow == 1 && role == 2) throw new Exception("unavailable");
                     calls.Add(flow + "." + role);
                     defaults[flow][role] = id;
-                });
+                }, other);
             } catch (Exception e) {
                 if (failure == "" || e.Message != "unavailable") throw;
             }
@@ -128,9 +133,15 @@ ${probe}
 '@ -ReferencedAssemblies 'System.Core'
 foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.RoleProbe]::Run($scope, $false) }
 [DefaultAudioPlugin.RoleProbe]::Run('all', $true)
-foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.RoleProbe]::Pair($scope, '') }
-[DefaultAudioPlugin.RoleProbe]::Pair('all', 'read')
-[DefaultAudioPlugin.RoleProbe]::Pair('all', 'write')`);
+foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.RoleProbe]::Pair($scope, '', $false, $false) }
+[DefaultAudioPlugin.RoleProbe]::Pair('all', 'read', $false, $false)
+[DefaultAudioPlugin.RoleProbe]::Pair('all', 'write', $false, $false)
+[DefaultAudioPlugin.RoleProbe]::Pair('standard', '', $true, $true)
+[DefaultAudioPlugin.RoleProbe]::Pair('communications', '', $true, $true)
+[DefaultAudioPlugin.RoleProbe]::Pair('standard', '', $false, $true)
+[DefaultAudioPlugin.RoleProbe]::Pair('communications', '', $true, $false)
+[DefaultAudioPlugin.RoleProbe]::Pair('all', '', $true, $true)
+[DefaultAudioPlugin.RoleProbe]::Pair('standard', 'last', $true, $true)`);
     const result = await runProcess(POWERSHELL_EXE, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file], { timeoutMs: 7000 });
     assert.deepEqual(result.trim().split(/\r?\n/), [
         "headset,headset,headset/0,1,2", "headset,headset,calls/0,1", "speakers,music,headset/2", "speakers,music,calls/0,1,0",
@@ -139,5 +150,11 @@ foreach ($scope in 'all','standard','communications') { [DefaultAudioPlugin.Role
         "a,b,speakers/d,e,mic/0.2,1.2",
         "a,b,c/d,e,f/",
         "a,b,external/d,e,f/0.0,0.1,0.2,1.0,1.0,0.1,0.0",
+        "speakers,speakers,headphones/mic,mic,boom/0.0,0.1,0.2,1.0,1.1,1.2",
+        "headphones,headphones,speakers/boom,boom,mic/0.0,0.1,0.2,1.0,1.1,1.2",
+        "speakers,speakers,c/mic,mic,boom/0.0,0.1,1.0,1.1,1.2",
+        "headphones,headphones,speakers/d,e,mic/0.0,0.1,0.2,1.2",
+        "speakers,speakers,speakers/mic,mic,mic/0.0,0.1,0.2,1.0,1.1,1.2",
+        "a,b,c/d,e,f/0.0,0.1,0.2,1.0,1.1,1.1,1.0,0.2,0.1,0.0",
     ]);
 });

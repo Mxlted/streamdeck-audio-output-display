@@ -1,6 +1,6 @@
 {
     "name": "com.nathan.defaultaudio",
-    "version": "1.5.0",
+    "version": "1.6.0",
     "description": "Stream Deck plugin that displays and sets default Windows audio devices.",
     "main": "com.nathan.defaultaudio.sdPlugin/bin/plugin.js",
     "type": "module",
