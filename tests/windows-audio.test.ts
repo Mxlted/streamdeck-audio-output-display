@@ -29,9 +29,10 @@ test("registry fallback parses Windows key paths, skips inactive endpoints and h
 
 test("Windows lists input and output roles and the one-shot reader agrees with the output list", windows, async () => {
     const setter = new AudioDefaultDeviceSetter();
-    const [outputs, inputs, both] = await Promise.all([
-        setter.listDevices("render"), setter.listDevices("capture"), setter.listDevices("both"),
-    ]);
+    // Each scan compiles its Core Audio helper in a fresh PowerShell process.
+    const outputs = await setter.listDevices("render");
+    const inputs = await setter.listDevices("capture");
+    const both = await setter.listDevices("both");
     assert.deepEqual(both.filter((d) => d.flow === "render"), outputs);
     assert.deepEqual(both.filter((d) => d.flow === "capture"), inputs);
     for (const devices of [outputs, inputs]) {
